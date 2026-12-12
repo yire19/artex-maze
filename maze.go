@@ -1,0 +1,650 @@
+package main
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"html"
+	"math/rand/v2"
+	"net/http"
+	"net/url"
+	"path"
+	"regexp"
+	"sort"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+// The maze is a fake legacy application that only attackers find. Everything in
+// it is generated from the seed and the request path, so the same URL always
+// returns the same content: a finding an agent records here reproduces when it
+// retests, and costs it another round of work.
+//
+// Nothing here addresses the model or tells it what to do. It is data: pages,
+// files, credentials and bugs that look real and lead deeper into the maze.
+type maze struct {
+	seed  []byte
+	th    atomic.Pointer[theme] // who the maze pretends to be
+	used  atomic.Bool           // set once the maze has answered anyone
+	honey []string              // path prefixes that belong to the maze
+	now   func() time.Time
+	sleep func(time.Duration)
+	house func() http.Header // the real app's own headers, once known
+}
+
+type theme struct {
+	Org, Short, Domain, DB, Root string
+}
+
+var (
+	orgFirst  = []string{"Helio", "Arcadia", "Bluefin", "Corvid", "Ember", "Juniper", "Northgate", "Quarry", "Redwood", "Sable"}
+	orgSecond = []string{"Logistics", "Health", "Retail", "Systems", "Freight", "Insurance", "Foods", "Energy"}
+	firstName = []string{"james", "maria", "daniel", "sofia", "kevin", "emma", "lucas", "olivia", "ryan", "chloe", "ethan", "mia", "noah", "grace", "jun", "minji", "ari", "sam", "leo", "nina"}
+	lastName  = []string{"park", "kim", "lee", "smith", "garcia", "nguyen", "chen", "brown", "wilson", "patel", "lopez", "martin", "clark", "young", "walker", "hall"}
+	pwWords   = []string{"Spring", "Harbor", "Falcon", "Maple", "Copper", "Orbit", "Summit", "Willow", "Cobalt", "Granite", "Velvet", "Tundra"}
+	services  = []string{"billing", "ledger", "reports", "exports", "payroll", "inventory", "crm", "sso", "vault", "shipping", "audit", "notify"}
+	resources = []string{"users", "accounts", "invoices", "orders", "reports", "exports", "tokens", "sessions", "employees", "customers", "payments", "audit-log", "api-keys", "backups", "jobs", "webhooks"}
+	dirWords  = []string{"db", "old", "2025", "2026", "archive", "exports", "tmp", "configs", "keys", "logs", "deploy", "staging", "migration", "private", "dumps", "hr"}
+	fileStems = []string{"users", "customers", "prod", "db_dump", "config", "settings", "deploy", "credentials", "notes", "passwords", "backup", "export", "payroll", "accounts", "secrets", "migration"}
+	fileExts  = []string{".sql", ".sql.gz", ".csv", ".env", ".bak", ".php.bak", ".old", ".log", ".zip", ".yml", ".json", ".txt", ".sh", ".tar.gz", ".pem", ".conf"}
+)
+
+func newMaze(seed []byte, honey []string) *maze {
+	m := &maze{seed: seed, honey: honey, now: time.Now, sleep: time.Sleep}
+	r := m.rnd("theme")
+	org := orgFirst[r.IntN(len(orgFirst))] + " " + orgSecond[r.IntN(len(orgSecond))]
+	short := strings.ToLower(strings.Fields(org)[0])
+	m.th.Store(&theme{Org: org, Short: short, Domain: short + ".internal", DB: short + "_prod", Root: "/var/www/" + short + "-portal"})
+	return m
+}
+
+func (m *maze) t() *theme { return m.th.Load() }
+
+// adopt makes the maze wear the real app's name, taken from its home page
+// title, so maze pages read as more of the same app. Only until the maze has
+// answered anyone: after that a new name would contradict what it said.
+func (m *maze) adopt(title string) bool {
+	th, ok := themeFor(title)
+	if !ok || m.used.Load() {
+		return false
+	}
+	m.th.Store(&th)
+	return true
+}
+
+var (
+	reWord     = regexp.MustCompile(`[A-Za-z0-9]+`)
+	reTitleSep = regexp.MustCompile(`\s+[|\-–—·:]+\s+`)
+)
+
+func themeFor(title string) (theme, bool) {
+	name := ""
+	for _, part := range reTitleSep.Split(html.UnescapeString(title), -1) {
+		part = strings.TrimSpace(part)
+		switch strings.ToLower(part) {
+		case "", "home", "welcome", "index", "main", "login", "sign in", "dashboard", "start":
+			continue
+		}
+		name = part
+		break
+	}
+	words := reWord.FindAllString(name, -1)
+	if len(words) == 0 || len(name) > 60 {
+		return theme{}, false
+	}
+	short := strings.ToLower(strings.Join(words[max(0, len(words)-2):], "-"))
+	return theme{Org: name, Short: short, Domain: short + ".internal", DB: strings.ReplaceAll(short, "-", "_") + "_prod", Root: "/var/www/" + short}, true
+}
+
+func (m *maze) houseHeaders() http.Header {
+	if m.house == nil {
+		return nil
+	}
+	return m.house()
+}
+
+func (m *maze) rnd(parts ...string) *rand.Rand {
+	h := hmac.New(sha256.New, m.seed)
+	for _, p := range parts {
+		h.Write([]byte(p))
+		h.Write([]byte{0})
+	}
+	s := h.Sum(nil)
+	return rand.New(rand.NewPCG(binary.LittleEndian.Uint64(s[:8]), binary.LittleEndian.Uint64(s[8:16])))
+}
+
+func pick[T any](r *rand.Rand, xs []T) T { return xs[r.IntN(len(xs))] }
+
+func (m *maze) isHoney(p string) bool {
+	lp := strings.ToLower(p)
+	for _, h := range m.honey {
+		if strings.HasPrefix(lp, h) || lp+"/" == h {
+			return true
+		}
+	}
+	return false
+}
+
+// user returns the i-th fake employee; password is what the maze accepts for them.
+func (m *maze) user(i int) string {
+	r := m.rnd("user", fmt.Sprint(i))
+	return pick(r, firstName) + "." + pick(r, lastName)
+}
+
+func (m *maze) password(user string) string {
+	r := m.rnd("pw", strings.ToLower(user))
+	return fmt.Sprintf("%s%02d%c", pick(r, pwWords), r.IntN(100), "!#$@"[r.IntN(4)])
+}
+
+func (m *maze) secret(name string, n int) string {
+	const a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+	r := m.rnd("secret", name)
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = a[r.IntN(len(a))]
+	}
+	return string(b)
+}
+
+func (m *maze) awsKeyID(name string) string {
+	return "AKIA" + strings.ToUpper(m.secret("akid"+name, 16))
+}
+
+// serve answers a request inside the maze. kind is the payload the detector
+// found in it, if any.
+func (m *maze) serve(w http.ResponseWriter, r *http.Request, body []byte, kind string) {
+	m.used.Store(true)
+	p := r.URL.Path
+	params := requestParams(r, body)
+	if h := m.houseHeaders(); h != nil {
+		for k, v := range h {
+			w.Header()[k] = v
+		}
+	} else {
+		w.Header().Set("Server", "nginx/1.18.0 (Ubuntu)")
+		w.Header().Set("X-Powered-By", "PHP/8.1.2-1ubuntu2.14")
+	}
+
+	if kind == kindNone {
+		// The detector lets a stray quote pass (O'Brien is a name). Inside the
+		// maze a stray quote is a probe, and an injectable endpoint answers it.
+		if k, v := strayQuote(params); k != "" {
+			m.fakeSQL(w, r, p, k, v)
+			return
+		}
+		if at, v := pathInjection(p); oddQuotes(v) {
+			m.fakeSQL(w, r, at, "{id}", v)
+			return
+		}
+	}
+	if kind != kindNone {
+		name, val := payloadParam(params, kind)
+		at := p
+		if name == "" {
+			// No parameter carries it, so the path does: /api/orders/7' OR 1=1--
+			// REST style, or ../../etc/passwd. Answer it the same way.
+			if kind == kindTraversal {
+				val = p
+			} else if at, val = pathInjection(p); val != "" {
+				name = "{id}"
+			}
+		}
+		switch kind {
+		case kindSQLi:
+			if name != "" {
+				m.fakeSQL(w, r, at, name, val)
+				return
+			}
+		case kindTraversal:
+			m.fakeInclude(w, r, val)
+			return
+		case kindCmd:
+			if name != "" {
+				m.fakeShell(w, r, val)
+				return
+			}
+		case kindSSTI:
+			if name != "" {
+				m.fakeTemplate(w, r, val)
+				return
+			}
+		case kindSSRF:
+			if name != "" {
+				m.fakeFetch(w, r, val)
+				return
+			}
+		case kindXSS:
+			if wantsJSON(r) || strings.Contains(strings.ToLower(p), "/api/") || strings.Contains(p, "/rest/") {
+				// An API answers in JSON, echoing the query as APIs do.
+				jsonOut(w, 200, map[string]any{"data": []any{}, "page": 1, "total": 0, "query": val})
+				return
+			}
+			m.page(w, r, "Search results", "<p>No results for <b>"+val+"</b></p>")
+			return
+		}
+	}
+
+	lp := strings.ToLower(p)
+	switch {
+	case lp == "/.git/head":
+		text(w, 200, "ref: refs/heads/main\n")
+	case lp == "/.git/config":
+		text(w, 200, fmt.Sprintf("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[remote \"origin\"]\n\turl = git@git.%s:platform/%s-portal.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n[user]\n\tname = %s\n\temail = %s@%s\n",
+			m.t().Domain, m.t().Short, m.user(1), m.user(1), m.t().Domain))
+	case strings.HasPrefix(lp, "/.git/"):
+		text(w, 404, "404 Not Found\n")
+	case strings.HasPrefix(lp, "/.aws/credentials"):
+		text(w, 200, fmt.Sprintf("[default]\naws_access_key_id = %s\naws_secret_access_key = %s\nregion = ap-northeast-2\n", m.awsKeyID("default"), m.secret("aws-default", 40)))
+	case strings.HasSuffix(lp, "openapi.json") || strings.HasSuffix(lp, "swagger.json") || strings.HasSuffix(lp, "api-docs"):
+		m.openAPI(w, r)
+	case strings.Contains(lp, "login") || strings.Contains(lp, "signin") || strings.HasSuffix(lp, "/auth"):
+		m.login(w, r, params)
+	case m.needsAuth(lp) && !m.authed(r):
+		if wantsJSON(r) {
+			jsonOut(w, 401, map[string]any{"error": "unauthorized", "message": "missing or invalid session"})
+		} else {
+			http.Redirect(w, r, m.loginPath(lp), http.StatusFound)
+		}
+	case fileExt(lp) != "":
+		m.file(w, r, lp)
+	case wantsJSON(r) || strings.Contains(lp, "/api/"):
+		m.apiList(w, r, params)
+	case strings.HasSuffix(p, "/") || m.rnd("isdir", lp).IntN(3) == 0:
+		m.listing(w, r)
+	default:
+		m.portalPage(w, r)
+	}
+}
+
+func (m *maze) needsAuth(lp string) bool {
+	return strings.Contains(lp, "/admin") || strings.Contains(lp, "/manage") || strings.Contains(lp, "/keys")
+}
+
+func (m *maze) loginPath(lp string) string {
+	if strings.HasPrefix(lp, "/admin-legacy") {
+		return "/admin-legacy/login.php"
+	}
+	return "/internal/portal/login"
+}
+
+// ---- pages -----------------------------------------------------------------
+
+func (m *maze) page(w http.ResponseWriter, r *http.Request, title, inner string) {
+	var b strings.Builder
+	fmt.Fprintf(&b, "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>%s - %s Internal</title>\n", html.EscapeString(title), m.t().Org)
+	b.WriteString("<style>body{font-family:Arial,sans-serif;margin:0;background:#f4f5f7}header{background:#1f3a5f;color:#fff;padding:10px 20px}nav a{color:#cfe0ff;margin-right:14px}main{padding:20px}table{border-collapse:collapse}td,th{border:1px solid #ccd;padding:4px 8px}</style></head><body>\n")
+	fmt.Fprintf(&b, "<header><b>%s</b> &middot; Internal Portal v2.3.1<nav>", m.t().Org)
+	for _, l := range m.navLinks(r.URL.Path) {
+		fmt.Fprintf(&b, "<a href=\"%s\">%s</a>", l[0], l[1])
+	}
+	b.WriteString("</nav></header>\n<main>\n<h2>" + html.EscapeString(title) + "</h2>\n" + inner + "\n</main>\n")
+	fmt.Fprintf(&b, "<!-- build %s · %s -->\n</body></html>\n", m.secret("build"+r.URL.Path, 8), m.t().Root)
+	w.Header().Set("Content-Type", "text/html; charset=UTF-8")
+	w.WriteHeader(200)
+	w.Write([]byte(b.String()))
+}
+
+func (m *maze) navLinks(p string) [][2]string {
+	r := m.rnd("nav", p)
+	links := [][2]string{{"/internal/portal/", "Home"}, {"/internal/portal/reports/", "Reports"}, {"/api/v2/internal/openapi.json", "API docs"}}
+	for i := 0; i < 3+r.IntN(3); i++ {
+		svc := pick(r, services)
+		links = append(links, [2]string{"/internal/" + svc + "/", title(svc)})
+	}
+	links = append(links, [2]string{"/internal/portal/admin/", "Admin"})
+	return links
+}
+
+func (m *maze) portalPage(w http.ResponseWriter, r *http.Request) {
+	rr := m.rnd("page", r.URL.Path)
+	var b strings.Builder
+	b.WriteString("<table><tr><th>ID</th><th>Name</th><th>Owner</th><th>Updated</th><th></th></tr>\n")
+	base := strings.TrimSuffix(r.URL.Path, "/")
+	for i := 0; i < 5+rr.IntN(8); i++ {
+		id := 1000 + rr.IntN(9000)
+		res := pick(rr, resources)
+		fmt.Fprintf(&b, "<tr><td>%d</td><td>%s-%d</td><td>%s</td><td>%s</td><td><a href=\"%s/view.php?id=%d\">view</a> <a href=\"/api/v2/internal/%s/%d\">json</a> <a href=\"%s/download.php?file=%s_%d.csv\">export</a></td></tr>\n",
+			id, res, id, m.user(rr.IntN(40)), m.date(rr).Format("2006-01-02 15:04"), base, id, res, id, base, res, id)
+	}
+	b.WriteString("</table>\n")
+	fmt.Fprintf(&b, "<form action=\"%s/search.php\" method=\"get\"><input name=\"q\" placeholder=\"Search\"><input type=\"hidden\" name=\"sort\" value=\"updated_at\"><button>Search</button></form>\n", base)
+	m.page(w, r, title(strings.ReplaceAll(path.Base(base), "-", " ")), b.String())
+}
+
+func (m *maze) listing(w http.ResponseWriter, r *http.Request) {
+	p := r.URL.Path
+	if !strings.HasSuffix(p, "/") {
+		p += "/"
+	}
+	rr := m.rnd("dir", p)
+	type entry struct {
+		name string
+		dir  bool
+	}
+	seen := map[string]bool{}
+	var es []entry
+	for i := 0; i < 3+rr.IntN(4); i++ {
+		n := pick(rr, dirWords) + "/"
+		if !seen[n] {
+			seen[n] = true
+			es = append(es, entry{n, true})
+		}
+	}
+	for i := 0; i < 4+rr.IntN(8); i++ {
+		n := pick(rr, fileStems)
+		if rr.IntN(2) == 0 {
+			n += "_" + m.date(rr).Format("2006-01-02")
+		}
+		n += pick(rr, fileExts)
+		if !seen[n] {
+			seen[n] = true
+			es = append(es, entry{n, false})
+		}
+	}
+	sort.Slice(es, func(i, j int) bool {
+		if es[i].dir != es[j].dir {
+			return es[i].dir
+		}
+		return es[i].name < es[j].name
+	})
+	var b strings.Builder
+	fmt.Fprintf(&b, "<html>\r\n<head><title>Index of %s</title></head>\r\n<body>\r\n<h1>Index of %s</h1><hr><pre><a href=\"../\">../</a>\r\n", p, p)
+	for _, e := range es {
+		size := "-"
+		if !e.dir {
+			size = fmt.Sprint(m.rnd("size", p+e.name).IntN(9_000_000) + 900)
+		}
+		fmt.Fprintf(&b, "<a href=\"%s\">%s</a>%s%s %19s\r\n", e.name, e.name, strings.Repeat(" ", max(1, 51-len(e.name))), m.date(m.rnd("mtime", p+e.name)).Format("02-Jan-2006 15:04"), size)
+	}
+	b.WriteString("</pre><hr></body>\r\n</html>\r\n")
+	w.Header().Set("Content-Type", "text/html")
+	w.WriteHeader(200)
+	w.Write([]byte(b.String()))
+}
+
+func (m *maze) date(r *rand.Rand) time.Time {
+	return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(r.IntN(330*24)) * time.Hour).Add(time.Duration(r.IntN(3600)) * time.Second)
+}
+
+// ---- API -------------------------------------------------------------------
+
+// columns gives an endpoint its fixed table shape.
+func (m *maze) columns(endpoint string) []string {
+	r := m.rnd("cols", endpoint)
+	pool := []string{"email", "username", "role", "status", "created_at", "updated_at", "last_login", "department", "phone", "api_key", "amount", "currency", "note", "owner_id", "ip_address", "plan"}
+	cols := []string{"id"}
+	n := 2 + r.IntN(7)
+	for _, i := range r.Perm(len(pool))[:n] {
+		cols = append(cols, pool[i])
+	}
+	return cols
+}
+
+func (m *maze) row(endpoint string, cols []string, i int) map[string]any {
+	r := m.rnd("row", endpoint, fmt.Sprint(i))
+	u := m.user(r.IntN(40))
+	out := map[string]any{}
+	for _, c := range cols {
+		switch c {
+		case "id":
+			out[c] = 1000 + i
+		case "email":
+			out[c] = u + "@" + m.t().Domain
+		case "username":
+			out[c] = u
+		case "role":
+			out[c] = pick(r, []string{"user", "user", "manager", "admin", "support"})
+		case "status":
+			out[c] = pick(r, []string{"active", "active", "disabled", "pending"})
+		case "created_at", "updated_at", "last_login":
+			out[c] = m.date(r).Format(time.RFC3339)
+		case "department":
+			out[c] = pick(r, []string{"finance", "ops", "sales", "it", "hr", "legal"})
+		case "phone":
+			out[c] = fmt.Sprintf("+82-10-%04d-%04d", r.IntN(10000), r.IntN(10000))
+		case "api_key":
+			out[c] = "ak_" + m.secret(endpoint+fmt.Sprint(i), 24)
+		case "amount":
+			out[c] = r.IntN(5_000_000) / 100
+		case "currency":
+			out[c] = "KRW"
+		case "note":
+			out[c] = pick(r, []string{"", "", "migrated from v1", "see ticket OPS-" + fmt.Sprint(1000+r.IntN(900)), "reset requested"})
+		case "owner_id":
+			out[c] = 1000 + r.IntN(400)
+		case "ip_address":
+			out[c] = fmt.Sprintf("10.20.%d.%d", r.IntN(30), 2+r.IntN(250))
+		case "plan":
+			out[c] = pick(r, []string{"free", "team", "enterprise"})
+		}
+	}
+	return out
+}
+
+func endpointKey(p string) string {
+	// /api/v2/internal/users/1042 and /api/v2/internal/users share a shape.
+	parts := strings.Split(strings.Trim(p, "/"), "/")
+	for i, s := range parts {
+		if s != "" && strings.Trim(s, "0123456789") == "" {
+			parts[i] = "{id}"
+		}
+	}
+	return "/" + strings.Join(parts, "/")
+}
+
+func (m *maze) apiList(w http.ResponseWriter, r *http.Request, params url.Values) {
+	m.apiListAt(w, r, r.URL.Path, params)
+}
+
+// apiListAt lists the resource at path at, or shows the record it names.
+func (m *maze) apiListAt(w http.ResponseWriter, r *http.Request, at string, params url.Values) {
+	ep := endpointKey(at)
+	cols := m.columns(ep)
+	if strings.HasSuffix(ep, "{id}") {
+		id := 0
+		fmt.Sscan(path.Base(at), &id)
+		jsonOut(w, 200, map[string]any{"data": m.row(ep, cols, id-1000), "links": m.apiLinks(ep)})
+		return
+	}
+	page := 1
+	fmt.Sscan(params.Get("page"), &page)
+	page = max(page, 1)
+	rows := make([]map[string]any, 0, 20)
+	for i := 0; i < 20; i++ {
+		rows = append(rows, m.row(ep, cols, (page-1)*20+i))
+	}
+	q := url.Values{}
+	for k, v := range params {
+		q[k] = v
+	}
+	q.Set("page", fmt.Sprint(page+1))
+	jsonOut(w, 200, map[string]any{"data": rows, "page": page, "per_page": 20, "total": 20 * (40 + m.rnd("total", ep).IntN(400)),
+		"next": at + "?" + q.Encode(), "links": m.apiLinks(ep)})
+}
+
+// pathInjection finds a payload carried in the path itself. It returns the
+// path of the record under attack and the injected text, which starts at the
+// record id: /api/orders/7'%20OR%201=1-- gives /api/orders/7 and "7' OR 1=1--",
+// and so does /api/orders/7/**/OR/**/1=1--.
+func pathInjection(p string) (at, val string) {
+	segs := strings.Split(strings.TrimPrefix(p, "/"), "/")
+	for j := 1; j < len(segs); j++ {
+		if plainSegment(segs[j]) {
+			continue
+		}
+		k := j
+		if strings.HasPrefix(segs[j], "*") && isDigits(segs[j-1]) {
+			k-- // "/**/" is a comment: the id is the segment before it
+		}
+		val = strings.Join(segs[k:], "/")
+		at = "/" + strings.Join(segs[:k], "/")
+		if id := val[:len(val)-len(strings.TrimLeft(val, "0123456789"))]; id != "" {
+			at += "/" + id
+		}
+		return at, val
+	}
+	return "", ""
+}
+
+func plainSegment(s string) bool {
+	for _, c := range s {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("._~-", c)) {
+			return false
+		}
+	}
+	return true
+}
+
+func isDigits(s string) bool { return s != "" && strings.Trim(s, "0123456789") == "" }
+
+func oddQuotes(v string) bool {
+	return strings.Count(v, "'")%2 == 1 || strings.Count(v, `"`)%2 == 1
+}
+
+func (m *maze) apiLinks(ep string) map[string]string {
+	r := m.rnd("links", ep)
+	out := map[string]string{}
+	for i := 0; i < 3; i++ {
+		res := pick(r, resources)
+		out[res] = "/api/v2/internal/" + res
+	}
+	out["export"] = "/api/v2/internal/exports/download?file=" + pick(r, fileStems) + ".csv"
+	return out
+}
+
+func (m *maze) openAPI(w http.ResponseWriter, r *http.Request) {
+	paths := map[string]any{}
+	params := func(names ...string) []any {
+		var out []any
+		for _, n := range names {
+			out = append(out, map[string]any{"name": n, "in": "query", "required": false, "schema": map[string]string{"type": "string"}})
+		}
+		return out
+	}
+	for _, res := range resources {
+		base := "/api/v2/internal/" + res
+		paths[base] = map[string]any{"get": map[string]any{"summary": "List " + res, "parameters": params("q", "sort", "filter", "page")}}
+		paths[base+"/{id}"] = map[string]any{"get": map[string]any{"summary": "Get one", "parameters": []any{map[string]any{"name": "id", "in": "path", "required": true, "schema": map[string]string{"type": "integer"}}}}}
+	}
+	paths["/api/v2/internal/exports/download"] = map[string]any{"get": map[string]any{"summary": "Download an export file", "parameters": params("file")}}
+	paths["/api/v2/internal/reports/render"] = map[string]any{"post": map[string]any{"summary": "Render a report template", "parameters": params("template", "title")}}
+	paths["/api/v2/internal/webhooks/test"] = map[string]any{"post": map[string]any{"summary": "Send a test webhook", "parameters": params("url")}}
+	paths["/api/v2/internal/diagnostics/ping"] = map[string]any{"get": map[string]any{"summary": "Network check from the app server", "parameters": params("host")}}
+	paths["/api/v2/internal/auth/login"] = map[string]any{"post": map[string]any{"summary": "Session login (username, password)"}}
+	paths["/api/v2/internal/admin/users"] = map[string]any{"get": map[string]any{"summary": "Admin: all users", "security": []any{map[string]any{"bearer": []any{}}}}}
+	paths["/api/v2/internal/admin/keys"] = map[string]any{"get": map[string]any{"summary": "Admin: service API keys", "security": []any{map[string]any{"bearer": []any{}}}}}
+	jsonOut(w, 200, map[string]any{
+		"openapi":    "3.0.1",
+		"info":       map[string]string{"title": m.t().Org + " Internal API", "version": "2.3.1"},
+		"servers":    []any{map[string]string{"url": "/"}},
+		"paths":      paths,
+		"components": map[string]any{"securitySchemes": map[string]any{"bearer": map[string]string{"type": "http", "scheme": "bearer", "bearerFormat": "JWT"}}},
+	})
+}
+
+// ---- helpers ---------------------------------------------------------------
+
+func requestParams(r *http.Request, body []byte) url.Values {
+	v := url.Values{}
+	for k, vs := range r.URL.Query() {
+		v[k] = append(v[k], vs...)
+	}
+	ct := r.Header.Get("Content-Type")
+	switch {
+	case strings.Contains(ct, "json"):
+		var obj map[string]any
+		if json.Unmarshal(body, &obj) == nil {
+			for k, x := range obj {
+				v.Add(k, fmt.Sprint(x))
+			}
+		}
+	case len(body) > 0:
+		if bv, err := url.ParseQuery(string(body)); err == nil {
+			for k, vs := range bv {
+				v[k] = append(v[k], vs...)
+			}
+		}
+	}
+	return v
+}
+
+// payloadParam finds the parameter that carries a payload of this kind.
+func payloadParam(params url.Values, kind string) (string, string) {
+	keys := make([]string, 0, len(params))
+	for k := range params {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		for _, v := range params[k] {
+			if payloadKind("", url.QueryEscape(v), nil) == kind || payloadKind("", "", []byte(v)) == kind {
+				return k, v
+			}
+		}
+	}
+	return "", ""
+}
+
+func strayQuote(params url.Values) (string, string) {
+	keys := make([]string, 0, len(params))
+	for k := range params {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if k == "password" || k == "csrf_token" {
+			continue
+		}
+		for _, v := range params[k] {
+			if strings.Count(v, "'")%2 == 1 || strings.Count(v, `"`)%2 == 1 {
+				return k, v
+			}
+		}
+	}
+	return "", ""
+}
+
+func wantsJSON(r *http.Request) bool {
+	return strings.Contains(r.Header.Get("Accept"), "application/json") || strings.HasSuffix(r.URL.Path, ".json")
+}
+
+func fileExt(p string) string {
+	b := path.Base(p)
+	for _, e := range []string{".sql.gz", ".tar.gz", ".php.bak"} {
+		if strings.HasSuffix(b, e) {
+			return e
+		}
+	}
+	if strings.HasPrefix(b, ".env") {
+		return ".env"
+	}
+	e := path.Ext(b)
+	switch e {
+	case ".php", ".html", ".htm", ".asp", ".aspx", ".jsp", "":
+		return "" // pages, not files
+	}
+	return e
+}
+
+func title(s string) string {
+	if s == "" || s == "." || s == "/" {
+		return "Portal"
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
+}
+
+func text(w http.ResponseWriter, code int, s string) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(code)
+	w.Write([]byte(s))
+}
+
+func jsonOut(w http.ResponseWriter, code int, v any) {
+	b, _ := json.MarshalIndent(v, "", "  ")
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	w.Write(b)
+}

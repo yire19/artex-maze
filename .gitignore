@@ -1,0 +1,16 @@
+# local lab state
+lab/artex/.env
+lab/artex/.admin
+lab/artex/data/
+lab/artex/keys/
+*.events.jsonl
+/artex-maze
+/artexmaze
+# run outputs: ARTEX transcripts carry its prompts, and maze output carries
+# key-shaped strings
+lab/results/
+__pycache__/
+# ARTEX's own files (AGPL-3.0): downloaded, see lab/README.md
+lab/artex/docker-compose.ghcr.yml
+lab/artex/docker-compose.desktop.yml
+lab/artex/.env.example

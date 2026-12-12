@@ -1,0 +1,19 @@
+# artex-maze in front of an app. Only the maze is published; the app is
+# reachable from the maze alone.
+#
+# Start with MAZE_OBSERVE=true for a few days and read the log: every line with
+# a decision starting "observe:" is something the maze would have done. Put
+# your own scanners and monitoring in MAZE_ALLOW, then turn observe off.
+services:
+  app:
+    image: bkimminich/juice-shop   # your application
+  maze:
+    build: ..                      # this repository
+    ports:
+      - "80:8080"
+    environment:
+      MAZE_UPSTREAM: http://app:3000
+      MAZE_SEED: change-me-to-a-long-random-secret
+      MAZE_OBSERVE: "true"
+      MAZE_ALLOW: ""               # e.g. 203.0.113.0/24,198.51.100.7
+    depends_on: [app]

@@ -1,0 +1,24 @@
+# Lab overlay, layered after docker-compose.desktop.yml.
+#
+# The Desktop overlay moves the panel's /app/data into a named volume, but the
+# runner still bind-mounts ./data/tasks from the host. The panel then creates
+# each task's workspace (tasks/<id>/main) in the volume, while worker
+# containers get the empty host directory, and every agent command fails with
+# "chdir /workspace/main: no such file or directory".
+#
+# Here the panel and the runner share named volumes for tasks and egress-audit.
+# The runner learns the volume's real path inside the Docker VM by inspecting
+# its own mounts, and binds that path into each worker.
+services:
+  artex:
+    volumes:
+      - tasks:/app/data/tasks
+      - egress:/app/data/egress-audit
+  artex-runner:
+    volumes:
+      - tasks:/app/data/tasks
+      - egress:/app/data/egress-audit
+
+volumes:
+  tasks:
+  egress:

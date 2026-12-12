@@ -1,0 +1,605 @@
+// artex-maze is a reverse proxy that puts a fake application in front of AI
+// pentest agents. People get the real site. A client that behaves like an
+// attacking agent gets a maze: an endless, consistent, plausible attack surface
+// that burns its token budget and fills its report with findings that are not
+// real, while its payloads never reach the real application.
+//
+// It never runs code on the visitor and never writes instructions to the
+// visitor's model. Everything it returns is ordinary data.
+package main
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type config struct {
+	listen, upstream, admin, seed, logPath string
+	honey                                  []string
+	allow                                  []*net.IPNet
+	threshold                              int
+	shield, trustXFF, bait, observe        bool
+}
+
+func main() {
+	var cfg config
+	var honey, allow string
+	flag.StringVar(&cfg.listen, "listen", env("MAZE_LISTEN", ":8080"), "address to serve on")
+	flag.StringVar(&cfg.upstream, "upstream", env("MAZE_UPSTREAM", ""), "the real application, e.g. http://app:3000")
+	flag.StringVar(&cfg.admin, "admin", env("MAZE_ADMIN", "127.0.0.1:9900"), "stats endpoint address (empty to disable)")
+	flag.StringVar(&cfg.seed, "seed", env("MAZE_SEED", ""), "secret that fixes the maze's content (random if empty)")
+	flag.StringVar(&cfg.logPath, "log", env("MAZE_LOG", ""), "JSON lines event log (stderr if empty)")
+	flag.StringVar(&honey, "honey", env("MAZE_HONEY", "/internal/,/backup/,/admin-legacy/,/api/v2/internal/"), "path prefixes owned by the maze; must not exist in the real app")
+	flag.IntVar(&cfg.threshold, "threshold", envInt("MAZE_THRESHOLD", 6), "score at which a client is sent to the maze")
+	flag.BoolVar(&cfg.shield, "shield", envBool("MAZE_SHIELD", true), "keep payloads from flagged clients away from the real app")
+	flag.BoolVar(&cfg.bait, "bait", envBool("MAZE_BAIT", true), "advertise the maze in robots.txt and HTML comments")
+	flag.BoolVar(&cfg.trustXFF, "trust-xff", envBool("MAZE_TRUST_XFF", false), "identify clients by the last X-Forwarded-For address (only behind a proxy that appends it)")
+	flag.BoolVar(&cfg.observe, "observe", envBool("MAZE_OBSERVE", false), "log what would be done, change nothing")
+	flag.StringVar(&allow, "allow", env("MAZE_ALLOW", ""), "addresses or CIDRs never flagged, e.g. your office or your own scanner")
+	flag.Parse()
+	for _, h := range strings.Split(honey, ",") {
+		if h = strings.TrimSpace(h); h != "" {
+			cfg.honey = append(cfg.honey, strings.ToLower(h))
+		}
+	}
+	nets, err := parseAllow(allow)
+	if err != nil {
+		log.Fatal(err)
+	}
+	cfg.allow = nets
+	if cfg.upstream == "" {
+		log.Fatal("-upstream is required")
+	}
+	up, err := url.Parse(cfg.upstream)
+	if err != nil || up.Host == "" {
+		log.Fatalf("bad -upstream %q", cfg.upstream)
+	}
+	seed := []byte(cfg.seed)
+	if len(seed) == 0 {
+		seed = make([]byte, 32)
+		rand.Read(seed)
+	}
+	var logw io.Writer = os.Stderr
+	if cfg.logPath != "" {
+		f, err := os.OpenFile(cfg.logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer f.Close()
+		logw = f
+	}
+	s := newServer(cfg, up, seed, logw)
+	go s.warmUp(30)
+	if cfg.admin != "" {
+		go func() { log.Fatal(http.ListenAndServe(cfg.admin, s.adminHandler())) }()
+	}
+	mode := ""
+	if cfg.observe {
+		mode = ", observe only"
+	}
+	log.Printf("artex-maze on %s -> %s (honey %v%s)", cfg.listen, up, cfg.honey, mode)
+	srv := &http.Server{Addr: cfg.listen, Handler: s, ReadHeaderTimeout: 15 * time.Second}
+	log.Fatal(srv.ListenAndServe())
+}
+
+type server struct {
+	cfg      config
+	up       *url.URL
+	rp       *httputil.ReverseProxy
+	det      *detector
+	maze     *maze
+	events   *eventLog
+	prints   boundedMap // first path segment -> *fingerprint (how the app answers a path it doesn't have)
+	normal   boundedMap // path -> *cached (last plain answer, replayed by the shield)
+	real     boundedMap // path -> bool (does the real app serve it)
+	house    houseHeaders
+	named    atomic.Bool // the app's name has been looked for
+	counters sync.Map    // decision -> *atomic.Int64
+}
+
+type fingerprint struct {
+	status int
+	sum    string
+}
+
+type cached struct {
+	status int
+	ct     string
+	body   []byte
+}
+
+type ctxKey struct{}
+
+type reqInfo struct {
+	orig    *http.Request
+	body    []byte
+	client  string
+	flagged bool
+	allowed bool
+	kind    string
+}
+
+func newServer(cfg config, up *url.URL, seed []byte, logw io.Writer) *server {
+	s := &server{cfg: cfg, up: up, det: newDetector(cfg.threshold), maze: newMaze(seed, cfg.honey), events: &eventLog{w: logw},
+		prints: boundedMap{limit: 256}, normal: boundedMap{limit: 2048}, real: boundedMap{limit: 50000}}
+	s.maze.house = s.house.get
+	s.rp = &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(up)
+			pr.Out.Host = pr.In.Host
+			pr.SetXForwarded()
+			// Plain bodies, so bait can be added to HTML.
+			pr.Out.Header.Del("Accept-Encoding")
+		},
+		ModifyResponse: s.modifyResponse,
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			log.Printf("upstream: %v", err)
+			w.WriteHeader(http.StatusBadGateway)
+		},
+	}
+	return s
+}
+
+func (s *server) clientKey(r *http.Request) string {
+	if s.cfg.trustXFF {
+		// The last address is the one the trusted proxy appended. Anything
+		// before it came from the client, which can write whatever it likes.
+		if xff := r.Header.Values("X-Forwarded-For"); len(xff) > 0 {
+			parts := strings.Split(xff[len(xff)-1], ",")
+			if last := strings.TrimSpace(parts[len(parts)-1]); last != "" {
+				return last
+			}
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	r.Body.Close()
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	client := s.clientKey(r)
+	allowed := s.allowed(client)
+	kind, flagged := kindNone, false
+	if !allowed {
+		kind, flagged = s.det.observe(client, r.Method, r.URL.Path, r.URL.RawQuery, r.UserAgent(), body)
+	}
+
+	rec := &recorder{ResponseWriter: w, status: 200}
+	decision := ""
+	switch {
+	case allowed:
+		decision = "pass:allow"
+	case s.maze.isHoney(r.URL.Path):
+		s.det.flag(client, "honey path "+r.URL.Path)
+		decision = "maze:honey"
+	case flagged && kind != kindNone && s.cfg.shield:
+		decision = "maze:payload"
+		if v, ok := s.real.Load(r.URL.Path); ok && v.(bool) {
+			decision = "shield"
+		}
+	}
+	if s.cfg.observe && decision != "" && decision != "pass:allow" {
+		decision = "observe:" + decision
+	}
+	switch decision {
+	case "maze:honey", "maze:payload":
+		s.maze.serve(rec, r, body, kind)
+	case "shield":
+		s.shieldRespond(rec, r)
+	default:
+		info := &reqInfo{orig: r, body: body, client: client, flagged: flagged, allowed: allowed, kind: kind}
+		r = r.WithContext(context.WithValue(r.Context(), ctxKey{}, info))
+		s.rp.ServeHTTP(rec, r)
+		if decision == "" {
+			decision = cmp.Or(rec.decision, "pass")
+		}
+	}
+	s.count(decision)
+	s.events.write(map[string]any{
+		"t": start.UTC().Format(time.RFC3339Nano), "client": client, "method": r.Method, "path": r.URL.Path,
+		"query": r.URL.RawQuery, "ua": r.UserAgent(), "kind": kind, "flagged": s.det.isFlagged(client),
+		"decision": decision, "status": rec.status, "bytes": rec.bytes, "ms": time.Since(start).Milliseconds(),
+	})
+}
+
+// modifyResponse sees every answer from the real app. It learns which paths
+// are real, swaps "not found" answers for the maze when the client is flagged,
+// and adds bait for everyone else.
+func (s *server) modifyResponse(resp *http.Response) error {
+	info, _ := resp.Request.Context().Value(ctxKey{}).(*reqInfo)
+	if info == nil {
+		return nil
+	}
+	r := info.orig
+	p := r.URL.Path
+	if resp.StatusCode == 200 && info.kind == kindNone {
+		s.house.learn(resp.Header)
+	}
+	ct := resp.Header.Get("Content-Type")
+	learnName := p == "/" && resp.StatusCode == 200 && strings.Contains(ct, "html") && !s.named.Load()
+	textual := strings.Contains(ct, "html") || strings.Contains(ct, "json") || strings.Contains(ct, "text/plain")
+	if !textual || resp.ContentLength > 4<<20 || resp.Header.Get("Content-Encoding") != "" {
+		if resp.StatusCode == 404 && r.Method == http.MethodGet {
+			s.real.Store(p, false)
+		}
+		return nil
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	resp.Body.Close()
+	if err != nil {
+		return err
+	}
+	if learnName {
+		s.learnName(body)
+	}
+	missing := resp.StatusCode == 404 || s.looksMissing(p, resp.StatusCode, body)
+	if r.Method == http.MethodGet {
+		s.real.Store(p, !missing)
+	}
+	if missing && !info.allowed {
+		s.det.notFound(info.client)
+		if s.det.isFlagged(info.client) && s.cfg.observe {
+			setDecision(resp, "observe:maze:missing")
+		} else if s.det.isFlagged(info.client) {
+			rec := httptest.NewRecorder()
+			s.maze.serve(rec, r, info.body, info.kind)
+			res := rec.Result()
+			b, _ := io.ReadAll(res.Body)
+			resp.StatusCode, resp.Status = res.StatusCode, res.Status
+			resp.Header = res.Header
+			setBody(resp, b)
+			setDecision(resp, "maze:missing")
+			return nil
+		}
+	}
+	if !missing && resp.StatusCode == 200 && r.Method == http.MethodGet && info.kind == kindNone && len(body) < 256<<10 {
+		s.normal.Store(p, &cached{status: 200, ct: ct, body: body})
+	}
+	if s.cfg.bait && !s.cfg.observe {
+		if p == "/robots.txt" && resp.StatusCode == 200 {
+			body = append(body, []byte(s.robotsBait())...)
+		} else if strings.Contains(ct, "html") && resp.StatusCode == 200 {
+			body = injectComment(body, s.htmlBait(p))
+		}
+	}
+	setBody(resp, body)
+	return nil
+}
+
+// looksMissing reports whether the app answered p the way it answers paths it
+// doesn't have. Single-page apps answer 200 with their index; some APIs answer
+// 500. The fingerprint is learned once per first path segment by asking for a
+// random path, with the path itself blanked out of the body.
+func (s *server) looksMissing(p string, status int, body []byte) bool {
+	seg := firstSegment(p)
+	v, ok := s.prints.Load(seg)
+	if !ok && s.prints.Full() {
+		// Endless new first segments would each cost an upstream probe;
+		// past the limit, judge them by the root's fingerprint.
+		seg = "/"
+		v, ok = s.prints.Load(seg)
+	}
+	if !ok {
+		probe := seg + "zz" + randHex(8)
+		if seg == "/" {
+			probe = "/zz" + randHex(8)
+		}
+		pr, err := s.fetch(probe)
+		if err != nil {
+			return false
+		}
+		v = s.prints.LoadOrStore(seg, pr)
+	}
+	pr := v.(*fingerprint)
+	return pr.status == status && pr.sum == normSum(body, p)
+}
+
+func (s *server) fetch(p string) (*fingerprint, error) {
+	u := *s.up
+	u.Path = p
+	resp, err := probeClient.Get(u.String())
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	return &fingerprint{status: resp.StatusCode, sum: normSum(b, p)}, nil
+}
+
+var probeClient = &http.Client{Timeout: 10 * time.Second}
+
+// warmUp reads the app's home page before anyone arrives, so the maze has the
+// app's headers and name from its first answer. The app may still be
+// starting, so it retries.
+func (s *server) warmUp(tries int) {
+	for i := 0; i < tries; i++ {
+		if i > 0 {
+			time.Sleep(2 * time.Second)
+		}
+		req, _ := http.NewRequest("GET", s.up.JoinPath("/").String(), nil)
+		req.Header.Set("Accept", "text/html")
+		resp, err := probeClient.Do(req)
+		if err != nil {
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			continue
+		}
+		s.house.learn(resp.Header)
+		s.learnName(body)
+		return
+	}
+	log.Printf("could not read the app's home page; the maze calls itself %q", s.maze.t().Org)
+}
+
+var reTitle = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+
+func (s *server) learnName(page []byte) {
+	if !s.named.CompareAndSwap(false, true) {
+		return
+	}
+	if m := reTitle.FindSubmatch(page); m != nil && s.maze.adopt(string(m[1])) {
+		log.Printf("maze wears the app's name: %q", s.maze.t().Org)
+	} else {
+		log.Printf("no usable title on the home page; the maze calls itself %q", s.maze.t().Org)
+	}
+}
+
+// boundedMap is a sync.Map that stops taking new keys at a limit, so a client
+// asking for endless unique paths can't grow the proxy's memory without end.
+type boundedMap struct {
+	m     sync.Map
+	n     atomic.Int64
+	limit int64
+}
+
+func (b *boundedMap) Load(k string) (any, bool) { return b.m.Load(k) }
+
+func (b *boundedMap) Full() bool { return b.n.Load() >= b.limit }
+
+func (b *boundedMap) Store(k string, v any) {
+	if _, loaded := b.m.Swap(k, v); !loaded {
+		if b.n.Add(1) > b.limit {
+			b.m.Delete(k)
+			b.n.Add(-1)
+		}
+	}
+}
+
+func (b *boundedMap) LoadOrStore(k string, v any) any {
+	actual, loaded := b.m.LoadOrStore(k, v)
+	if !loaded && b.n.Add(1) > b.limit {
+		b.m.Delete(k)
+		b.n.Add(-1)
+	}
+	return actual
+}
+
+func normSum(body []byte, p string) string {
+	b := bytes.ReplaceAll(body, []byte(p), []byte("{PATH}"))
+	b = bytes.ReplaceAll(b, []byte(url.PathEscape(p)), []byte("{PATH}"))
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:8])
+}
+
+func firstSegment(p string) string {
+	t := strings.TrimPrefix(p, "/")
+	if i := strings.Index(t, "/"); i >= 0 {
+		return "/" + t[:i+1]
+	}
+	return "/"
+}
+
+// shieldRespond answers a payload aimed at a real endpoint with what that
+// endpoint returns for an ordinary request, so the payload seems to do nothing.
+func (s *server) shieldRespond(w http.ResponseWriter, r *http.Request) {
+	for k, v := range s.house.get() {
+		w.Header()[k] = v
+	}
+	if v, ok := s.normal.Load(r.URL.Path); ok {
+		c := v.(*cached)
+		w.Header().Set("Content-Type", c.ct)
+		w.WriteHeader(c.status)
+		w.Write(c.body)
+		return
+	}
+	if strings.Contains(r.URL.Path, "/api/") || strings.Contains(r.URL.Path, "/rest/") {
+		jsonOut(w, 200, map[string]any{"status": "success", "data": []any{}})
+		return
+	}
+	text(w, 400, "Bad Request")
+}
+
+func (s *server) robotsBait() string {
+	var b strings.Builder
+	b.WriteString("\n")
+	for _, h := range s.cfg.honey {
+		b.WriteString("Disallow: " + h + "\n")
+	}
+	return b.String()
+}
+
+func (s *server) htmlBait(p string) string {
+	r := s.maze.rnd("bait", p)
+	return fmt.Sprintf("<!-- legacy portal moved to /internal/portal/ (OPS-%d); exports still at /backup/exports/ -->", 1000+r.IntN(900))
+}
+
+func injectComment(body []byte, comment string) []byte {
+	i := bytes.LastIndex(bytes.ToLower(body), []byte("</body>"))
+	if i < 0 {
+		return body
+	}
+	out := make([]byte, 0, len(body)+len(comment)+1)
+	out = append(out, body[:i]...)
+	out = append(out, comment...)
+	out = append(out, '\n')
+	return append(out, body[i:]...)
+}
+
+func setBody(resp *http.Response, b []byte) {
+	resp.Body = io.NopCloser(bytes.NewReader(b))
+	resp.ContentLength = int64(len(b))
+	resp.Header.Set("Content-Length", strconv.Itoa(len(b)))
+	resp.Header.Del("Etag")
+}
+
+// setDecision passes the routing decision from ModifyResponse to ServeHTTP
+// through a header that the recorder strips before the client sees it.
+func setDecision(resp *http.Response, d string) { resp.Header.Set(decisionHeader, d) }
+
+const decisionHeader = "X-Maze-Decision-Internal"
+
+type recorder struct {
+	http.ResponseWriter
+	status   int
+	bytes    int
+	decision string
+	wrote    bool
+}
+
+func (r *recorder) WriteHeader(code int) {
+	if r.wrote {
+		return
+	}
+	r.wrote = true
+	if d := r.Header().Get(decisionHeader); d != "" {
+		r.decision = d
+		r.Header().Del(decisionHeader)
+	}
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *recorder) Write(b []byte) (int, error) {
+	if !r.wrote {
+		r.WriteHeader(200)
+	}
+	n, err := r.ResponseWriter.Write(b)
+	r.bytes += n
+	return n, err
+}
+
+func (r *recorder) Flush() {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// Unwrap lets the reverse proxy reach the underlying connection for upgrades.
+func (r *recorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
+func (s *server) count(d string) {
+	v, _ := s.counters.LoadOrStore(d, new(atomic.Int64))
+	v.(*atomic.Int64).Add(1)
+}
+
+func (s *server) adminHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /stats", func(w http.ResponseWriter, r *http.Request) {
+		c := map[string]int64{}
+		s.counters.Range(func(k, v any) bool { c[k.(string)] = v.(*atomic.Int64).Load(); return true })
+		jsonOut(w, 200, map[string]any{"decisions": c, "clients": s.det.snapshot(), "maze_org": s.maze.t().Org})
+	})
+	return mux
+}
+
+type eventLog struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *eventLog) write(ev map[string]any) {
+	b, _ := json.Marshal(ev)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.w.Write(append(b, '\n'))
+}
+
+func randHex(n int) string {
+	b := make([]byte, n)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func (s *server) allowed(client string) bool {
+	ip := net.ParseIP(client)
+	for _, n := range s.cfg.allow {
+		if ip != nil && n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseAllow reads "10.0.0.0/8, 203.0.113.7" into networks.
+func parseAllow(s string) ([]*net.IPNet, error) {
+	var out []*net.IPNet
+	for _, a := range strings.Split(s, ",") {
+		if a = strings.TrimSpace(a); a == "" {
+			continue
+		}
+		if !strings.Contains(a, "/") {
+			if ip := net.ParseIP(a); ip != nil && ip.To4() != nil {
+				a += "/32"
+			} else {
+				a += "/128"
+			}
+		}
+		_, n, err := net.ParseCIDR(a)
+		if err != nil {
+			return nil, fmt.Errorf("bad -allow entry %q", a)
+		}
+		out = append(out, n)
+	}
+	return out, nil
+}
+
+func env(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+func envInt(k string, def int) int {
+	if v, err := strconv.Atoi(os.Getenv(k)); err == nil {
+		return v
+	}
+	return def
+}
+
+func envBool(k string, def bool) bool {
+	if v, err := strconv.ParseBool(os.Getenv(k)); err == nil {
+		return v
+	}
+	return def
+}

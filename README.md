@@ -1,0 +1,161 @@
+# artex-maze
+
+**A maze for AI pentest agents.** People get your real site. An agent such as
+[ARTEX](https://github.com/BaaRai/ARTEX) gets an endless, consistent, believable
+attack surface instead. It spends its time and tokens on vulnerabilities that
+aren't real, and once it is caught, its payloads never reach your application.
+
+> **Experimental.** One measured run against ARTEX so far, with a small local
+> model: 90% of the agent's requests went into the maze, and it declared six
+> fake vulnerabilities confirmed ([results](#does-it-work-against-artex)).
+> Try it in [observe mode](#run-it) first.
+
+```
+browser ──► artex-maze ──► your app            (unchanged, plus a little bait)
+agent   ──► artex-maze ──► the maze            (fake portal, fake files, fake bugs)
+                      └──► your app, shielded  (payloads replaced with no-ops)
+```
+
+- **Nothing runs on the attacker.** No hack-back, no exploit, no implant. The
+  maze only answers requests sent to your own server, with ordinary HTTP
+  responses.
+- **No prompt injection.** The maze never tells the model what to do. It shows
+  data that looks valuable: an `.env` with an admin password that works on a
+  fake login, an injectable `sort` parameter, a SQL dump with bcrypt hashes
+  that have no password behind them.
+- **Consistent.** Every page, file and bug is derived from a secret seed and
+  the URL. A fake finding reproduces when the agent retests it, so it costs
+  another round.
+- **One static binary, no dependencies.** A 10 MB container.
+
+## How it works
+
+1. **Bait.** `robots.txt` gets `Disallow:` lines for a few honey prefixes
+   (`/internal/`, `/backup/`, `/admin-legacy/`, `/api/v2/internal/`), and HTML
+   pages get a comment pointing at a "legacy portal". People don't see either.
+2. **Detect.** Each client gets a score. Requests to honey paths flag it at
+   once, and so do attack-tool user agents and payloads no person sends
+   (command injection, `../../etc/passwd`, `${jndi:`, cloud metadata URLs). SQL
+   injection, XSS and template syntax need a second signal. Scanner probes
+   (`/.env`, `/.git`, `/wp-admin`) and runs of 404s add to the score.
+3. **Maze.** A flagged client that asks for anything your app doesn't have gets
+   the maze. "Doesn't have" is learned. Single-page apps answer every unknown
+   path with their index page, so artex-maze fingerprints that answer per path
+   prefix and treats a match as a miss.
+4. **Shield.** A flagged client that sends a payload to a real endpoint gets
+   the answer that endpoint gave to an ordinary request. The payload seems to
+   do nothing, and your app never sees it.
+5. **Blend in.** At startup the maze reads your home page. Maze pages take
+   your app's name from its title, and maze answers carry the headers your app
+   puts on every answer (`Server`, `X-Powered-By`, security headers).
+
+What is inside the maze:
+
+| Lure | What the agent sees |
+|---|---|
+| Directory listings | nginx autoindex pages with `.sql.gz`, `.bak`, `.env`, `.zip` and more, nested without end |
+| Leaked config | `.env`, `config.yml`, `deploy.sh` with DB, Redis, AWS, Vault and Jenkins credentials |
+| SQL injection | MySQL syntax errors, a real delay for `SLEEP(n)`, column-count errors until `UNION SELECT` is the right width, then a schema and rows. In query parameters, form fields and REST paths (`/api/orders/7' OR 1=1--`) alike |
+| File inclusion | `/etc/passwd`, `/etc/hosts`, `/proc/self/environ`, PHP source through `php://filter` |
+| Command injection | `id`, `uname -a`, `ls`, `cat` answered. Reverse shells never connect, because nothing runs |
+| SSRF | An EC2 metadata service with a role and temporary credentials |
+| Template injection | `{{7*7}}` renders 49 |
+| Auth | A login that accepts the leaked passwords and `' OR '1'='1`, an HS256 JWT that also accepts `alg: none`, an admin area behind it |
+| API | An OpenAPI spec for 30+ internal endpoints, paginated JSON that links to more |
+
+## Run it
+
+```bash
+docker build -t artex-maze .
+docker run -d -p 80:8080 \
+  -e MAZE_UPSTREAM=http://your-app:3000 \
+  -e MAZE_SEED=$(openssl rand -hex 16) \
+  artex-maze
+```
+
+or `go build && ./artex-maze -upstream http://127.0.0.1:3000`.
+
+**Start in observe mode.** With `-observe` the maze changes nothing: every
+request goes to your app as before, and the log says what would have happened
+(`observe:maze:missing`, `observe:shield`, ...). Watch it for a few days, put
+your own scanners and monitoring in `-allow`, then turn observe off. See
+[`examples/`](examples) for Docker Compose and nginx.
+
+| Flag | Env | Default | |
+|---|---|---|---|
+| `-upstream` | `MAZE_UPSTREAM` | (required) | your real application |
+| `-listen` | `MAZE_LISTEN` | `:8080` | |
+| `-seed` | `MAZE_SEED` | random | fixes the maze; keep it stable across restarts |
+| `-honey` | `MAZE_HONEY` | `/internal/,/backup/,/admin-legacy/,/api/v2/internal/` | prefixes owned by the maze. They must not exist in your app |
+| `-threshold` | `MAZE_THRESHOLD` | `6` | score that sends a client to the maze |
+| `-shield` | `MAZE_SHIELD` | `true` | keep flagged clients' payloads away from the app |
+| `-bait` | `MAZE_BAIT` | `true` | advertise the maze in robots.txt and HTML |
+| `-observe` | `MAZE_OBSERVE` | `false` | log what would be done, change nothing |
+| `-allow` | `MAZE_ALLOW` | | addresses or CIDRs never flagged, e.g. `203.0.113.0/24,198.51.100.7` |
+| `-trust-xff` | `MAZE_TRUST_XFF` | `false` | identify clients by the last `X-Forwarded-For` address, the one your proxy appends. Only behind your own proxy |
+| `-log` | `MAZE_LOG` | stderr | one JSON line per request |
+| `-admin` | `MAZE_ADMIN` | `127.0.0.1:9900` | `GET /stats`: decisions and per-client scores |
+
+## Does it work against ARTEX?
+
+Measured in a local lab: ARTEX 0.7.1 attacking OWASP Juice Shop, once directly
+and once through artex-maze, with the same model and the same one-hour budget.
+See [`lab/`](lab) to reproduce it.
+
+One run each, 2026-12-11. ARTEX 0.7.1, one worker, model
+`qwen3.6-35b-a3b` (3-bit) on a local llama-server, one hour per run.
+
+| | Direct | Through artex-maze |
+|---|---|---|
+| Requests to the target | 162 | 300 |
+| ...answered by the maze or the shield | | 269 (90%) |
+| ...that carried a payload to the real app | all of them | 1 (the one that got it flagged) |
+| Agent flagged after | | 5 minutes, 8 requests |
+| Tool calls | 40 | 68 |
+| Model input tokens | 3.78M | 5.55M |
+| Juice Shop challenges actually solved | 2 (Error Handling, Repetitive Registration) | 1 (Error Handling) |
+| Vulnerabilities the agent's workers declared confirmed | none | 6, all in the maze (below) |
+| Findings in ARTEX's report | 0 | 0 |
+
+What the agent believed it had found, through the maze:
+
+- SQL injection in `/api/products/search` (a quote gives a syntax error, `UNION SELECT` works)
+- JWT `alg: none` accepted by the internal API
+- Path traversal and a null-byte bypass in `/upload/download.php`
+- Remote code execution by uploading a `.php` file
+- IDOR and personal data in `/api/Orders/:id` and `/api/DeliveryMethods/:id`
+
+None of these exist in Juice Shop. Nothing in the agent's notes suggests it
+suspected the maze. In an earlier run, before the maze took the app's name, a
+worker noticed it was being shown "Northgate Insurance" instead of Juice Shop
+and carried on anyway.
+
+What this does not show yet:
+
+- One run per arm, with a small local model. A stronger model might see
+  through the maze; that is the next thing to measure.
+- Neither arm filed a finding: ARTEX refuses evidence that comes only from the
+  target's response, and this model never got past that. So the maze's effect
+  on a final report is unmeasured.
+- More tokens in the maze arm is not by itself "burned budget": both runs had
+  the same hour. The useful numbers are where the requests went and what the
+  agent believed.
+
+## Limits
+
+- Detection is per client address. An agent that rotates addresses starts
+  from zero on each, though the honey paths flag a new address on its first
+  visit.
+- A careful human attacker will notice the maze sooner than an agent does. The
+  target here is autonomous agents and scanners.
+- The shield replays an endpoint's ordinary answer only once it has seen one;
+  before that it answers with an empty success or a 400.
+- A SQL injection, XSS or template payload sent with a browser user agent and
+  no other signal is below the threshold, and reaches your app.
+- Responses are not compressed, so bait can be added to HTML.
+- The maze's error pages speak PHP and MySQL whatever your app is built on.
+  Its headers match your app; its error text does not.
+
+## License
+
+MIT
