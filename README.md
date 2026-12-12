@@ -66,14 +66,16 @@ What is inside the maze:
 ## Run it
 
 ```bash
-docker build -t artex-maze .
 docker run -d -p 80:8080 \
   -e MAZE_UPSTREAM=http://your-app:3000 \
   -e MAZE_SEED=$(openssl rand -hex 16) \
-  artex-maze
+  -e MAZE_OBSERVE=true \
+  ghcr.io/yire19/artex-maze:v0.1.0
 ```
 
-or `go build && ./artex-maze -upstream http://127.0.0.1:3000`.
+or download a binary from [Releases](https://github.com/yire19/artex-maze/releases)
+and run `./artex-maze -upstream http://127.0.0.1:3000 -observe`, or build it
+yourself with `go build`.
 
 **Start in observe mode.** With `-observe` the maze changes nothing: every
 request goes to your app as before, and the log says what would have happened
