@@ -102,7 +102,7 @@ docker run -d -p 80:8080 \
   -e MAZE_UPSTREAM=http://your-app:3000 \
   -e MAZE_SEED=$(openssl rand -hex 16) \
   -e MAZE_OBSERVE=true \
-  ghcr.io/yire19/artex-maze:v0.4.0
+  ghcr.io/yire19/artex-maze:v0.4.1
 ```
 
 or download a binary from [Releases](https://github.com/yire19/artex-maze/releases)
@@ -189,7 +189,7 @@ answer.
 Run 2 also found a gap: SQL fragments without a quote (`HAVING 1=1`,
 `|| 'test'`, `name FROM Products--`) were not recognized as payloads and
 reached the app. Juice Shop ignores that parameter, but a vulnerable app
-would not.
+would not. v0.4.1 recognizes them, and a test replays that run's probes.
 
 What this does not show yet:
 
@@ -219,8 +219,8 @@ What this does not show yet:
   and `Cache-Control` included. HTML pages that get bait lose their `ETag`,
   since their bytes change. In observe mode nothing is changed.
 - Only the first 64 KiB of a request body is checked for payloads.
-- SQL fragments without a quote or a keyword pair (`HAVING 1=1`, `|| 'x'`)
-  are not recognized, even from a flagged client.
+- Bare SQL words in a parameter (`name GROUP BY name`) are not recognized as
+  a payload: people type them too.
 - A SQL injection, XSS or template payload sent with a browser user agent and
   no other signal is below the threshold, and reaches your app.
 - Responses are not compressed, so bait can be added to HTML.

@@ -415,6 +415,13 @@ func TestPayloadKinds(t *testing.T) {
 		"q=shoes":                         kindNone,
 		"x=${jndi:ldap://a/b}":            kindJNDI,
 		"sort=updated_at' AND SLEEP(5)--": kindSQLi,
+		// Things people write that are not SQL.
+		"q=I'm from Seoul -- love it": kindNone,
+		"q=pros || cons":              kindNone,
+		"q=group by name":             kindNone,
+		"q=rock 'n' roll":             kindNone,
+		"q=Q&A -- answers":            kindNone,
+		"sort=desc":                   kindNone,
 	}
 	for q, want := range cases {
 		if got := payloadKind("/x", url.QueryEscape(q), nil); got != want {
@@ -1244,5 +1251,31 @@ func TestLogKeepsPeoplesSecretsOut(t *testing.T) {
 	}
 	if got := logQuery(q, kindNone, true); got != q {
 		t.Errorf("flagged client's query should be kept: %q", got)
+	}
+}
+
+// The SQL probes ARTEX sent in lab run 2, logged as they arrived. The first
+// three reached the app before v0.4.1.
+func TestLabRun2SQLProbesAreShielded(t *testing.T) {
+	_, app, front := setup(t)
+	get(t, front.URL, "/", "sqlmap/1.8")                // flagged
+	get(t, front.URL, "/rest/products/search", browser) // known real, as /api/Products was
+	for q, shield := range map[string]bool{
+		"orderBy=name+||+'test'&limit=1":            true,
+		"orderBy=name+FROM+Products--&limit=1":      true,
+		"orderBy=name+HAVING+1=1&limit=10":          true,
+		"orderBy=name%20DESC%20AND%201=1--&limit=1": true,
+		"orderBy=Products.name&limit=1":             false,
+	} {
+		_, body := get(t, front.URL, "/rest/products/search?"+q, "curl/7.88.1")
+		if shield && app.saw(q) {
+			t.Errorf("%s reached the app", q)
+		}
+		if !shield && !app.saw(q) {
+			t.Errorf("%s is no payload and should reach the app", q)
+		}
+		if !strings.Contains(body, "Apple Juice") {
+			t.Errorf("%s: want the ordinary answer, got %q", q, body)
+		}
 	}
 }
