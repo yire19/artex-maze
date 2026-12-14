@@ -35,11 +35,11 @@ import (
 )
 
 type config struct {
-	listen, upstream, admin, seed, logPath string
-	honey                                  []string
-	allow                                  []*net.IPNet
-	threshold                              int
-	shield, trustXFF, bait, observe        bool
+	listen, upstream, admin, seed, logPath, stack string
+	honey                                         []string
+	allow                                         []*net.IPNet
+	threshold                                     int
+	shield, trustXFF, bait, observe               bool
 }
 
 func main() {
@@ -56,6 +56,7 @@ func main() {
 	flag.BoolVar(&cfg.bait, "bait", envBool("MAZE_BAIT", true), "advertise the maze in robots.txt and HTML comments")
 	flag.BoolVar(&cfg.trustXFF, "trust-xff", envBool("MAZE_TRUST_XFF", false), "identify clients by the last X-Forwarded-For address (only behind a proxy that appends it)")
 	flag.BoolVar(&cfg.observe, "observe", envBool("MAZE_OBSERVE", false), "log what would be done, change nothing")
+	flag.StringVar(&cfg.stack, "stack", env("MAZE_STACK", "auto"), "what the maze claims to run on: auto (learned from the app's headers), php, node, python, java, dotnet, optionally with a database: node/postgres")
 	flag.StringVar(&allow, "allow", env("MAZE_ALLOW", ""), "addresses or CIDRs never flagged, e.g. your office or your own scanner")
 	flag.Parse()
 	for _, h := range strings.Split(honey, ",") {
@@ -68,6 +69,9 @@ func main() {
 		log.Fatal(err)
 	}
 	cfg.allow = nets
+	if _, ok := stackFor(cfg.stack); !ok && cfg.stack != "auto" && cfg.stack != "" {
+		log.Fatalf("bad -stack %q", cfg.stack)
+	}
 	if cfg.upstream == "" {
 		log.Fatal("-upstream is required")
 	}
@@ -98,7 +102,7 @@ func main() {
 	if cfg.observe {
 		mode = ", observe only"
 	}
-	log.Printf("artex-maze on %s -> %s (honey %v%s)", cfg.listen, up, cfg.honey, mode)
+	log.Printf("artex-maze on %s -> %s (honey %v, stack %s%s)", cfg.listen, up, cfg.honey, cfg.stack, mode)
 	srv := &http.Server{Addr: cfg.listen, Handler: s, ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10}
 	log.Fatal(srv.ListenAndServe())
 }
@@ -144,6 +148,9 @@ func newServer(cfg config, up *url.URL, seed []byte, logw io.Writer) *server {
 	s := &server{cfg: cfg, up: up, det: newDetector(cfg.threshold), maze: newMaze(seed, cfg.honey), events: &eventLog{w: logw},
 		prints: boundedMap{limit: 256}, normal: boundedMap{limit: 2048}, real: boundedMap{limit: 50000}}
 	s.maze.house = s.house.get
+	if st, ok := stackFor(cfg.stack); ok {
+		s.maze.setStack(st)
+	}
 	s.rp = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(up)
@@ -266,6 +273,7 @@ func (s *server) modifyResponse(resp *http.Response) error {
 	p := r.URL.Path
 	if resp.StatusCode == 200 && info.kind == kindNone {
 		s.house.learn(resp.Header)
+		s.learnStack(resp.Header)
 	}
 	ct := resp.Header.Get("Content-Type")
 	learnName := p == "/" && resp.StatusCode == 200 && strings.Contains(ct, "html") && !s.named.Load()
@@ -411,11 +419,24 @@ func (s *server) warmUp(tries int) {
 		if resp.StatusCode != 200 {
 			continue
 		}
+		s.real.Store("/", true)
 		s.house.learn(resp.Header)
+		s.learnStack(resp.Header)
 		s.learnName(body)
 		return
 	}
 	log.Printf("could not read the app's home page; the maze calls itself %q", s.maze.t().Org)
+}
+
+// learnStack makes the maze claim the stack the app's headers give away.
+func (s *server) learnStack(h http.Header) {
+	if s.maze.fixed.Load() {
+		return
+	}
+	if name := detectStack(h); name != "" && s.maze.adoptStack(name) {
+		st := s.maze.s()
+		log.Printf("maze claims the app's stack: %s with %s", st.Name, st.DB)
+	}
 }
 
 var reTitle = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
@@ -617,7 +638,7 @@ func (s *server) adminHandler() http.Handler {
 	mux.HandleFunc("GET /stats", func(w http.ResponseWriter, r *http.Request) {
 		c := map[string]int64{}
 		s.counters.Range(func(k, v any) bool { c[k.(string)] = v.(*atomic.Int64).Load(); return true })
-		jsonOut(w, 200, map[string]any{"decisions": c, "clients": s.det.snapshot(), "maze_org": s.maze.t().Org})
+		jsonOut(w, 200, map[string]any{"decisions": c, "clients": s.det.snapshot(), "maze_org": s.maze.t().Org, "maze_stack": s.maze.s().Name + "/" + s.maze.s().DB})
 	})
 	return mux
 }

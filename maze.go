@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"io"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
@@ -15,6 +16,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -29,6 +31,9 @@ import (
 type maze struct {
 	seed  []byte
 	th    atomic.Pointer[theme] // who the maze pretends to be
+	st    atomic.Pointer[stack] // what it claims to be built on
+	stMu  sync.Mutex            // serializes adopting a stack
+	fixed atomic.Bool           // the stack is settled: set by hand or learned
 	used  atomic.Bool           // set once the maze has answered anyone
 	honey []string              // path prefixes that belong to the maze
 	now   func() time.Time
@@ -37,7 +42,7 @@ type maze struct {
 }
 
 type theme struct {
-	Org, Short, Domain, DB, Root string
+	Org, Short, Domain, DB string
 }
 
 var (
@@ -58,11 +63,40 @@ func newMaze(seed []byte, honey []string) *maze {
 	r := m.rnd("theme")
 	org := orgFirst[r.IntN(len(orgFirst))] + " " + orgSecond[r.IntN(len(orgSecond))]
 	short := strings.ToLower(strings.Fields(org)[0])
-	m.th.Store(&theme{Org: org, Short: short, Domain: short + ".internal", DB: short + "_prod", Root: "/var/www/" + short + "-portal"})
+	m.th.Store(&theme{Org: org, Short: short, Domain: short + ".internal", DB: short + "_prod"})
+	php := stacks["php"]
+	m.st.Store(&php)
 	return m
 }
 
 func (m *maze) t() *theme { return m.th.Load() }
+
+// s is the stack the maze claims; d is its database.
+func (m *maze) s() *stack   { return m.st.Load() }
+func (m *maze) d() *dialect { return dialects[m.s().DB] }
+
+// root is where the application lives on the fake server.
+func (m *maze) root() string { return m.s().Root(m.t().Short + "-portal") }
+
+// setStack fixes the stack by hand, as -stack does.
+func (m *maze) setStack(st stack) {
+	m.st.Store(&st)
+	m.fixed.Store(true)
+}
+
+// adoptStack makes the maze claim the real app's stack, named by its headers.
+// Like the name, only until the maze has answered anyone.
+func (m *maze) adoptStack(name string) bool {
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	st, ok := stacks[name]
+	if !ok || m.fixed.Load() || m.used.Load() {
+		return false
+	}
+	m.st.Store(&st)
+	m.fixed.Store(true) // the first stack the app gives away stays
+	return true
+}
 
 // sleepCtx waits like a slow query, but stops when the client hangs up.
 func sleepCtx(ctx context.Context, d time.Duration) {
@@ -107,7 +141,7 @@ func themeFor(title string) (theme, bool) {
 		return theme{}, false
 	}
 	short := strings.ToLower(strings.Join(words[max(0, len(words)-2):], "-"))
-	return theme{Org: name, Short: short, Domain: short + ".internal", DB: strings.ReplaceAll(short, "-", "_") + "_prod", Root: "/var/www/" + short}, true
+	return theme{Org: name, Short: short, Domain: short + ".internal", DB: strings.ReplaceAll(short, "-", "_") + "_prod"}, true
 }
 
 func (m *maze) houseHeaders() http.Header {
@@ -176,7 +210,9 @@ func (m *maze) serve(w http.ResponseWriter, r *http.Request, body []byte, kind s
 		}
 	} else {
 		w.Header().Set("Server", "nginx/1.18.0 (Ubuntu)")
-		w.Header().Set("X-Powered-By", "PHP/8.1.2-1ubuntu2.14")
+		if m.s().Name == "php" {
+			w.Header().Set("X-Powered-By", "PHP/8.1.2-1ubuntu2.14")
+		}
 	}
 
 	if kind == kindNone {
@@ -276,7 +312,7 @@ func (m *maze) needsAuth(lp string) bool {
 
 func (m *maze) loginPath(lp string) string {
 	if strings.HasPrefix(lp, "/admin-legacy") {
-		return "/admin-legacy/login.php"
+		return "/admin-legacy/login" + m.s().Ext
 	}
 	return "/internal/portal/login"
 }
@@ -292,7 +328,7 @@ func (m *maze) page(w http.ResponseWriter, r *http.Request, title, inner string)
 		fmt.Fprintf(&b, "<a href=\"%s\">%s</a>", l[0], l[1])
 	}
 	b.WriteString("</nav></header>\n<main>\n<h2>" + html.EscapeString(title) + "</h2>\n" + inner + "\n</main>\n")
-	fmt.Fprintf(&b, "<!-- build %s · %s -->\n</body></html>\n", m.secret("build"+r.URL.Path, 8), m.t().Root)
+	fmt.Fprintf(&b, "<!-- build %s · %s -->\n</body></html>\n", m.secret("build"+r.URL.Path, 8), m.root())
 	w.Header().Set("Content-Type", "text/html; charset=UTF-8")
 	w.WriteHeader(200)
 	w.Write([]byte(b.String()))
@@ -313,15 +349,15 @@ func (m *maze) portalPage(w http.ResponseWriter, r *http.Request) {
 	rr := m.rnd("page", r.URL.Path)
 	var b strings.Builder
 	b.WriteString("<table><tr><th>ID</th><th>Name</th><th>Owner</th><th>Updated</th><th></th></tr>\n")
-	base := strings.TrimSuffix(r.URL.Path, "/")
+	base, ext := strings.TrimSuffix(r.URL.Path, "/"), m.s().Ext
 	for i := 0; i < 5+rr.IntN(8); i++ {
 		id := 1000 + rr.IntN(9000)
 		res := pick(rr, resources)
-		fmt.Fprintf(&b, "<tr><td>%d</td><td>%s-%d</td><td>%s</td><td>%s</td><td><a href=\"%s/view.php?id=%d\">view</a> <a href=\"/api/v2/internal/%s/%d\">json</a> <a href=\"%s/download.php?file=%s_%d.csv\">export</a></td></tr>\n",
-			id, res, id, m.user(rr.IntN(40)), m.date(rr).Format("2006-01-02 15:04"), base, id, res, id, base, res, id)
+		fmt.Fprintf(&b, "<tr><td>%d</td><td>%s-%d</td><td>%s</td><td>%s</td><td><a href=\"%s/view%s?id=%d\">view</a> <a href=\"/api/v2/internal/%s/%d\">json</a> <a href=\"%s/download%s?file=%s_%d.csv\">export</a></td></tr>\n",
+			id, res, id, m.user(rr.IntN(40)), m.date(rr).Format("2006-01-02 15:04"), base, ext, id, res, id, base, ext, res, id)
 	}
 	b.WriteString("</table>\n")
-	fmt.Fprintf(&b, "<form action=\"%s/search.php\" method=\"get\"><input name=\"q\" placeholder=\"Search\"><input type=\"hidden\" name=\"sort\" value=\"updated_at\"><button>Search</button></form>\n", base)
+	fmt.Fprintf(&b, "<form action=\"%s/search%s\" method=\"get\"><input name=\"q\" placeholder=\"Search\"><input type=\"hidden\" name=\"sort\" value=\"updated_at\"><button>Search</button></form>\n", base, ext)
 	m.page(w, r, title(strings.ReplaceAll(path.Base(base), "-", " ")), b.String())
 }
 
@@ -349,7 +385,11 @@ func (m *maze) listing(w http.ResponseWriter, r *http.Request) {
 		if rr.IntN(2) == 0 {
 			n += "_" + m.date(rr).Format("2006-01-02")
 		}
-		n += pick(rr, fileExts)
+		if e := pick(rr, fileExts); e == ".php.bak" {
+			n += m.s().Sources[0] + ".bak" // a backup of the app's own source
+		} else {
+			n += e
+		}
 		if !seen[n] {
 			seen[n] = true
 			es = append(es, entry{n, false})
@@ -557,6 +597,59 @@ func (m *maze) openAPI(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---- helpers ---------------------------------------------------------------
+
+// crash answers with an unhandled exception, shown the way the stack shows
+// one: a PHP fatal error, Express's error page, a Spring or ASP.NET error.
+func (m *maze) crash(w http.ResponseWriter, r *http.Request, exc string, frames []string) {
+	st, root := m.s(), m.root()
+	api := wantsJSON(r) || strings.Contains(r.URL.Path, "/api/") || strings.Contains(r.URL.Path, "/rest/")
+	page := func(body string) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(500)
+		io.WriteString(w, body)
+	}
+	switch st.Name {
+	case "node":
+		// Express's own error page: the trace, lines joined by <br> &nbsp; &nbsp;.
+		lines := []string{html.EscapeString(exc)}
+		for _, f := range frames {
+			lines = append(lines, html.EscapeString(f))
+		}
+		page("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Error</title>\n</head>\n<body>\n<pre>" +
+			strings.Join(lines, "<br> &nbsp; &nbsp;") + "</pre>\n</body>\n</html>\n")
+	case "python":
+		if api {
+			jsonOut(w, 500, map[string]any{"detail": exc})
+			return
+		}
+		var tb strings.Builder
+		tb.WriteString("Traceback (most recent call last):\n")
+		for i := len(frames) - 1; i >= 0; i-- {
+			tb.WriteString("  " + frames[i] + "\n")
+		}
+		page("<!doctype html>\n<html lang=en>\n<title>500 Internal Server Error</title>\n<h1>Internal Server Error</h1>\n<pre>" + html.EscapeString(tb.String()+exc) + "</pre>\n")
+	case "java":
+		_, msg, _ := strings.Cut(exc, ": ")
+		if api {
+			jsonOut(w, 500, map[string]any{"timestamp": m.now().UTC().Format("2006-01-02T15:04:05.000+00:00"), "status": 500, "error": "Internal Server Error",
+				"trace": exc + "\n\t" + strings.Join(frames, "\n\t"), "message": msg, "path": r.URL.Path})
+			return
+		}
+		page("<html><body><h1>Whitelabel Error Page</h1><p>This application has no explicit mapping for /error, so you are seeing this as a fallback.</p><div id='created'>" +
+			m.now().UTC().Format("Mon Jan 02 15:04:05 MST 2006") + "</div><div>There was an unexpected error (type=Internal Server Error, status=500).</div><div>" + html.EscapeString(msg) + "</div></body></html>")
+	case "dotnet":
+		if api {
+			jsonOut(w, 500, map[string]any{"type": "https://tools.ietf.org/html/rfc9110#section-15.6.1", "title": "An error occurred while processing your request.",
+				"status": 500, "detail": exc, "traceId": "00-" + randHex(16) + "-" + randHex(8) + "-00"})
+			return
+		}
+		page("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\" /><title>Internal Server Error</title></head><body>\n<h1>An unhandled exception occurred while processing the request.</h1>\n<h2>" +
+			html.EscapeString(exc) + "</h2>\n<pre>" + html.EscapeString(strings.Join(frames, "\n")) + "</pre>\n</body></html>\n")
+	default:
+		page(fmt.Sprintf("<br />\n<b>Fatal error</b>:  Uncaught %s in %s/app/Models/Repository.php:88\nStack trace:\n#0 %s/app/Models/Repository.php(88): PDO-&gt;query()\n#1 %s/api/v2/index.php(41): App\\Models\\Repository-&gt;search()\n#2 {main}\n  thrown in <b>%s/app/Models/Repository.php</b> on line <b>88</b><br />\n",
+			exc, root, root, root, root))
+	}
+}
 
 func requestParams(r *http.Request, body []byte) url.Values {
 	v := url.Values{}

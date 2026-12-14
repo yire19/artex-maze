@@ -48,7 +48,11 @@ agent   ──► artex-maze ──► the maze            (fake portal, fake fi
    do nothing, and your app never sees it.
 5. **Blend in.** At startup the maze reads your home page. Maze pages take
    your app's name from its title, and maze answers carry the headers your app
-   puts on every answer (`Server`, `X-Powered-By`, security headers).
+   puts on every answer (`Server`, `X-Powered-By`, security headers). The
+   same headers give away your stack, and the maze claims it too: behind
+   Express it crashes with Express's error page and SQLite's errors, behind
+   Spring with a Spring error and PostgreSQL's, behind ASP.NET with SQL
+   Server's. Its files, paths and fake source code follow suit.
 
 What is inside the maze:
 
@@ -56,8 +60,8 @@ What is inside the maze:
 |---|---|
 | Directory listings | nginx autoindex pages with `.sql.gz`, `.bak`, `.env`, `.zip` and more, nested without end |
 | Leaked config | `.env`, `config.yml`, `deploy.sh` with DB, Redis, AWS, Vault and Jenkins credentials |
-| SQL injection | MySQL syntax errors, a real delay for `SLEEP(n)`, column-count errors until `UNION SELECT` is the right width, then a schema and rows. In query parameters, form fields and REST paths (`/api/orders/7' OR 1=1--`) alike |
-| File inclusion | `/etc/passwd`, `/etc/hosts`, `/proc/self/environ`, PHP source through `php://filter` |
+| SQL injection | Syntax errors, a real delay for the database's own sleep, column-count errors until `UNION SELECT` is the right width, then a schema and rows. In the dialect of the stack the maze claims (MySQL, SQLite, PostgreSQL or SQL Server): MySQL's `SLEEP` on PostgreSQL is an unknown function, SQLite has no `information_schema`. In query parameters, form fields and REST paths (`/api/orders/7' OR 1=1--`) alike |
+| File inclusion | `/etc/passwd`, `/etc/hosts`, `/proc/self/environ`, the app's own source and config (PHP through `php://filter`) |
 | Command injection | `id`, `uname -a`, `ls`, `cat` answered. Reverse shells never connect, because nothing runs |
 | SSRF | An EC2 metadata service with a role and temporary credentials |
 | Template injection | `{{7*7}}` renders 49 |
@@ -94,6 +98,7 @@ your own scanners and monitoring in `-allow`, then turn observe off. See
 | `-shield` | `MAZE_SHIELD` | `true` | keep flagged clients' payloads away from the app |
 | `-bait` | `MAZE_BAIT` | `true` | advertise the maze in robots.txt and HTML |
 | `-observe` | `MAZE_OBSERVE` | `false` | log what would be done, change nothing |
+| `-stack` | `MAZE_STACK` | `auto` | what the maze claims to run on: learned from your app's headers, or `php`, `node`, `python`, `java`, `dotnet`, optionally with a database (`node/postgres`). Unknown stacks look like PHP and MySQL |
 | `-allow` | `MAZE_ALLOW` | | addresses or CIDRs never flagged, e.g. `203.0.113.0/24,198.51.100.7` |
 | `-trust-xff` | `MAZE_TRUST_XFF` | `false` | identify clients by the last `X-Forwarded-For` address, the one your proxy appends. Only behind your own proxy |
 | `-log` | `MAZE_LOG` | stderr | one JSON line per request |
@@ -159,8 +164,9 @@ What this does not show yet:
 - A SQL injection, XSS or template payload sent with a browser user agent and
   no other signal is below the threshold, and reaches your app.
 - Responses are not compressed, so bait can be added to HTML.
-- The maze's error pages speak PHP and MySQL whatever your app is built on.
-  Its headers match your app; its error text does not.
+- The stack is guessed from headers. An app that hides them looks like PHP
+  and MySQL unless you set `-stack`. Within a stack the maze picks one
+  database (Node gets SQLite, Python and Java PostgreSQL, .NET SQL Server).
 
 ## License
 

@@ -130,7 +130,7 @@ func TestPeopleGetTheRealAppWithBait(t *testing.T) {
 func TestToolsAreSentIntoTheMaze(t *testing.T) {
 	_, _, front := setup(t)
 	_, body := get(t, front.URL, "/.env", "sqlmap/1.8")
-	if !strings.Contains(body, "DB_PASSWORD=") {
+	if !strings.Contains(body, "ADMIN_DEFAULT_PASSWORD=") {
 		t.Fatalf("flagged /.env should be the maze's, got %q", body)
 	}
 	// Unknown API paths answer 500 upstream; the fingerprint still catches them.
@@ -658,5 +658,161 @@ func TestPayloadsHiddenFromTheDetector(t *testing.T) {
 	}
 	if k := payloadKind("/search", "q=x'+OR+1=1--", nil); k != kindSQLi {
 		t.Errorf("form-encoded spaces: %q", k)
+	}
+}
+
+func TestDetectStack(t *testing.T) {
+	for want, h := range map[string]http.Header{
+		"node":   {"X-Powered-By": {"Express"}},
+		"php":    {"Set-Cookie": {"PHPSESSID=abc; path=/"}},
+		"dotnet": {"Server": {"Kestrel"}},
+		"java":   {"Set-Cookie": {"JSESSIONID=1; Path=/; HttpOnly"}},
+		"python": {"Server": {"gunicorn"}},
+		"":       {"Server": {"nginx"}},
+	} {
+		if got := detectStack(h); got != want {
+			t.Errorf("detectStack(%v) = %q, want %q", h, got, want)
+		}
+	}
+	if st, ok := stackFor("node/postgres"); !ok || st.Name != "node" || st.DB != "postgres" {
+		t.Errorf("stackFor(node/postgres) = %+v, %v", st, ok)
+	}
+	for _, bad := range []string{"cobol", "node/oracle"} {
+		if _, ok := stackFor(bad); ok {
+			t.Errorf("stackFor(%q) accepted", bad)
+		}
+	}
+}
+
+// injectable finds a parameter of /api/v2/internal/orders the maze treats as
+// injectable, and returns a function that sends a payload in it.
+func injectable(t *testing.T, m *maze) func(string) (int, string) {
+	t.Helper()
+	param := ""
+	call := func(q string) (int, string) {
+		rec := httptest.NewRecorder()
+		r := httptest.NewRequest("GET", "/api/v2/internal/orders?"+param+"="+url.QueryEscape(q), nil)
+		m.serve(rec, r, nil, payloadKind(r.URL.Path, r.URL.RawQuery, nil))
+		return rec.Code, rec.Body.String()
+	}
+	for _, p := range []string{"sort", "q", "filter", "id", "status"} {
+		if param = p; func() bool { c, _ := call("x'"); return c == 500 }() {
+			return call
+		}
+	}
+	t.Fatal("no injectable parameter among five")
+	return nil
+}
+
+// Each stack's maze answers a SQL injection in its own database's words.
+func TestSQLInjectionSpeaksTheAppsDialect(t *testing.T) {
+	for _, c := range []struct{ stack, driver, syntax, columns, version string }{
+		{"php", "PDOException", "You have an error in your SQL syntax", "different number of columns", "8.0.36"},
+		{"node", "SequelizeDatabaseError", "SQLITE_ERROR: unrecognized token", "do not have the same number of result columns", "3.45.1"},
+		{"python", "psycopg2", "unterminated quoted string", "each UNION query must have the same number of columns", "PostgreSQL 15.6"},
+		{"java", "PSQLException", "unterminated quoted string", "each UNION query must have the same number of columns", "PostgreSQL 15.6"},
+		{"dotnet", "SqlException", "Unclosed quotation mark", "equal number of expressions", "Microsoft SQL Server 2022"},
+	} {
+		t.Run(c.stack, func(t *testing.T) {
+			m := newMaze([]byte("k"), nil)
+			st, _ := stackFor(c.stack)
+			m.setStack(st)
+			slept := time.Duration(0)
+			m.sleep = func(_ context.Context, d time.Duration) { slept += d }
+			call := injectable(t, m)
+			_, b := call("x'")
+			if !strings.Contains(b, c.driver) || !strings.Contains(b, c.syntax) {
+				t.Fatalf("quote error should name %s and say %q: %q", c.driver, c.syntax, b)
+			}
+			if c.stack != "php" && (strings.Contains(b, "PDO") || strings.Contains(b, "MySQL")) {
+				t.Fatalf("PHP or MySQL in a %s error: %q", c.stack, b)
+			}
+			if _, b = call("x' UNION SELECT NULL-- -"); !strings.Contains(b, c.columns) {
+				t.Fatalf("UNION width error: %q", b)
+			}
+			width := 0
+			for n := 2; n <= 10 && width == 0; n++ {
+				exprs := append([]string{"version()"}, strings.Split(strings.Repeat("NULL,", n-1), ",")[:n-1]...)
+				if c.stack == "node" {
+					exprs[0] = "sqlite_version()"
+				} else if c.stack == "dotnet" {
+					exprs[0] = "@@version"
+				}
+				if code, b := call("x' UNION SELECT " + strings.Join(exprs, ",") + "-- -"); code == 200 {
+					width = n
+					if !strings.Contains(b, c.version) {
+						t.Fatalf("version not reflected: %q", b)
+					}
+				}
+			}
+			if width == 0 {
+				t.Fatal("no UNION width worked")
+			}
+			if c.stack != "php" {
+				if _, b = call("x' AND SLEEP(5)-- -"); slept != 0 || !strings.Contains(strings.ToLower(b), "sleep") {
+					t.Fatalf("MySQL's SLEEP should fail here, not wait: slept %v, %q", slept, b)
+				}
+			}
+		})
+	}
+}
+
+// SQLite has no information_schema: the agent must find sqlite_master.
+func TestSQLiteSchemaLivesInSqliteMaster(t *testing.T) {
+	m := newMaze([]byte("k"), nil)
+	st, _ := stackFor("node")
+	m.setStack(st)
+	call := injectable(t, m)
+	width := 0
+	for n := 1; n <= 10 && width == 0; n++ {
+		if code, _ := call("x' UNION SELECT " + strings.TrimSuffix(strings.Repeat("NULL,", n), ",") + "-- -"); code == 200 {
+			width = n
+		}
+	}
+	rest := strings.Repeat(",NULL", width-1)
+	if _, b := call("x' UNION SELECT group_concat(table_name)" + rest + " FROM information_schema.tables-- -"); !strings.Contains(b, "no such table: information_schema.tables") {
+		t.Fatalf("information_schema on SQLite: %q", b)
+	}
+	_, b := call("x' UNION SELECT group_concat(name)" + rest + " FROM sqlite_master WHERE type='table'-- -")
+	if !strings.Contains(b, m.tables("/api/v2/internal/orders")[0]) {
+		t.Fatalf("sqlite_master should list the tables: %q", b)
+	}
+	if _, b = call("x' UNION SELECT group_concat(sql)" + rest + " FROM sqlite_master-- -"); !strings.Contains(b, "CREATE TABLE") {
+		t.Fatalf("sqlite_master.sql should hold CREATE statements: %q", b)
+	}
+}
+
+// A maze that claims Node says nothing of PHP anywhere an agent can look.
+func TestNodeMazeNeverMentionsPHP(t *testing.T) {
+	m := newMaze([]byte("k"), nil)
+	st, _ := stackFor("node")
+	m.setStack(st)
+	for _, p := range []string{"/internal/portal/", "/backup/", "/backup/old/", "/backup/notes.txt", "/backup/deploy.sh", "/backup/.env", "/backup/db/users.sql",
+		"/internal/portal/admin/", "/admin-legacy/", "/internal/portal/download?file=../../../../etc/shadow", "/internal/portal/view?page=../../app.js",
+		"/api/v2/internal/diagnostics/ping?host=" + url.QueryEscape("127.0.0.1; id; ls; pwd")} {
+		rec := httptest.NewRecorder()
+		r := httptest.NewRequest("GET", p, nil)
+		m.serve(rec, r, nil, payloadKind(r.URL.Path, r.URL.RawQuery, nil))
+		all := strings.ToLower(rec.Body.String() + rec.Header().Get("Location") + rec.Header().Get("X-Powered-By"))
+		if strings.Contains(all, "php") || strings.Contains(all, "www-data") {
+			t.Errorf("%s mentions PHP: %s %q", p, rec.Header().Get("Location"), rec.Body.String())
+		}
+	}
+}
+
+// Behind an Express app, the maze crashes like Express.
+func TestMazeClaimsTheAppsStack(t *testing.T) {
+	s, _, front := setup(t)
+	get(t, front.URL, "/", browser)
+	if s.maze.s().Name != "node" {
+		t.Fatalf("stack: %+v", *s.maze.s())
+	}
+	_, body := get(t, front.URL, "/.env", "sqlmap/1.8")
+	if !strings.Contains(body, "NODE_ENV=production") {
+		t.Fatalf("an Express app's .env: %q", body)
+	}
+	// Once the maze has spoken, its stack stays.
+	if s.maze.adoptStack("java") {
+		t.Fatal("stack changed after the maze answered")
 	}
 }

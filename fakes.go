@@ -26,13 +26,15 @@ import (
 // the right width, then a schema and rows that never end.
 
 var (
-	reSleep   = regexp.MustCompile(`(?i)(?:sleep|pg_sleep)\s*\(\s*(\d+)|waitfor\s+delay\s+'0:0:(\d+)'`)
 	reOrderBy = regexp.MustCompile(`(?i)\border\s+by\s+(\d+)`)
 	reUnion   = regexp.MustCompile(`(?i)\bunion\s+(?:all\s+)?select\s+([\s\S]+?)(?:\s+from\s+([\s\S]+?))?\s*(?:--|#|/\*|;|$)`)
 	reFalse   = regexp.MustCompile(`(?i)\band\s+(?:'?(\w+)'?\s*=\s*'?(\w+)'?)`)
 	reErrFn   = regexp.MustCompile(`(?i)(?:extractvalue|updatexml)\s*\(([\s\S]+)\)`)
 	reWhereT  = regexp.MustCompile(`(?i)table_name\s*=\s*['"]?(\w+)`)
 	reFromT   = regexp.MustCompile(`(?i)^\s*(?:\w+\.)?(\w+)`)
+	reQuoted  = regexp.MustCompile(`['"](\w+)['"]`)
+	// Error-based reads on databases that reject a string where a number goes.
+	reCast = regexp.MustCompile(`(?i)\bcast\s*\(([\s\S]+?)\s+as\s+(?:int|integer|bigint|numeric)\s*\)|\bconvert\s*\(\s*int\s*,([\s\S]+?)\)`)
 )
 
 func (m *maze) tables(ep string) []string {
@@ -100,7 +102,8 @@ func (m *maze) cell(table, col string, i int) string {
 
 // fakeSQL answers an injection into param of the resource at path at: the
 // request path for a query parameter, the record path for one carried in the
-// path itself (/api/orders/7' -> /api/orders/7).
+// path itself (/api/orders/7' -> /api/orders/7). It answers in the dialect of
+// the database the maze claims.
 func (m *maze) fakeSQL(w http.ResponseWriter, r *http.Request, at, param, val string) {
 	// "/**/" is how payloads spell a space where spaces are filtered.
 	val = strings.ReplaceAll(val, "/**/", " ")
@@ -110,25 +113,36 @@ func (m *maze) fakeSQL(w http.ResponseWriter, r *http.Request, at, param, val st
 		m.apiListAt(w, r, at, url.Values{})
 		return
 	}
+	d := m.d()
 	ncols := 3 + rr.IntN(6)
-	if s := reSleep.FindStringSubmatch(val); s != nil {
-		n, _ := strconv.Atoi(s[1] + s[2])
-		m.sleep(r.Context(), time.Duration(min(n, 10))*time.Second)
-		m.apiListAt(w, r, at, url.Values{})
+	if fn := d.foreignCall(val); fn != "" {
+		m.sqlError(w, r, d.noFunc(m.t().DB, fn))
 		return
+	}
+	if d.sleep != nil {
+		if s := d.sleep.FindStringSubmatch(val); s != nil {
+			n, _ := strconv.Atoi(s[1])
+			m.sleep(r.Context(), time.Duration(min(n, 10))*time.Second)
+			m.apiListAt(w, r, at, url.Values{})
+			return
+		}
 	}
 	if s := reOrderBy.FindStringSubmatch(val); s != nil {
 		if n, _ := strconv.Atoi(s[1]); n > ncols {
-			m.sqlError(w, fmt.Sprintf("SQLSTATE[42S22]: Column not found: 1054 Unknown column '%d' in 'order clause'", n))
+			m.sqlError(w, r, d.orderBy(n, ncols))
 			return
 		}
 		m.apiListAt(w, r, at, url.Values{})
 		return
 	}
 	if s := reUnion.FindStringSubmatch(val); s != nil {
+		if t := d.foreignTable(s[2]); t != "" {
+			m.sqlError(w, r, d.noTable(m.t().DB, t))
+			return
+		}
 		exprs := splitTop(s[1])
 		if len(exprs) != ncols {
-			m.sqlError(w, "SQLSTATE[21000]: Cardinality violation: 1222 The used SELECT statements have a different number of columns")
+			m.sqlError(w, r, d.columns)
 			return
 		}
 		row := map[string]any{}
@@ -139,7 +153,11 @@ func (m *maze) fakeSQL(w http.ResponseWriter, r *http.Request, at, param, val st
 		return
 	}
 	if s := reErrFn.FindStringSubmatch(val); s != nil {
-		m.sqlError(w, "SQLSTATE[HY000]: General error: 1105 XPATH syntax error: '~"+m.evalSQL(ep, s[1], "")+"'")
+		m.sqlError(w, r, "SQLSTATE[HY000]: General error: 1105 XPATH syntax error: '~"+m.evalSQL(ep, s[1], "")+"'")
+		return
+	}
+	if s := reCast.FindStringSubmatch(val); s != nil && d.cast != nil {
+		m.sqlError(w, r, d.cast(m.evalSQL(ep, s[1]+s[2], "")))
 		return
 	}
 	if s := reFalse.FindStringSubmatch(val); s != nil && s[1] != s[2] {
@@ -151,24 +169,22 @@ func (m *maze) fakeSQL(w http.ResponseWriter, r *http.Request, at, param, val st
 		if len(near) > 40 {
 			near = near[:40]
 		}
-		m.sqlError(w, fmt.Sprintf("SQLSTATE[42000]: Syntax error or access violation: 1064 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '%s' ORDER BY updated_at DESC LIMIT 0, 20' at line 1", near))
+		m.sqlError(w, r, d.syntax(near))
 		return
 	}
 	m.apiListAt(w, r, at, url.Values{})
 }
 
-func (m *maze) sqlError(w http.ResponseWriter, msg string) {
-	body := fmt.Sprintf("<br />\n<b>Fatal error</b>:  Uncaught PDOException: %s in %s/app/Models/Repository.php:88\nStack trace:\n#0 %s/app/Models/Repository.php(88): PDO-&gt;query()\n#1 %s/api/v2/index.php(41): App\\Models\\Repository-&gt;search()\n#2 {main}\n  thrown in <b>%s/app/Models/Repository.php</b> on line <b>88</b><br />\n",
-		msg, m.t().Root, m.t().Root, m.t().Root, m.t().Root)
-	w.Header().Set("Content-Type", "text/html; charset=UTF-8")
-	w.WriteHeader(500)
-	w.Write([]byte(body))
+func (m *maze) sqlError(w http.ResponseWriter, r *http.Request, msg string) {
+	m.crash(w, r, m.s().dbException(msg), m.s().frames(m.root()))
 }
 
 // evalSQL gives a plausible value for one UNION SELECT expression.
 func (m *maze) evalSQL(ep, expr, from string) string {
+	d := m.d()
 	e := strings.TrimSpace(expr)
 	le := strings.ToLower(e)
+	lf := strings.ToLower(from)
 	switch {
 	case le == "null":
 		return ""
@@ -179,23 +195,37 @@ func (m *maze) evalSQL(ep, expr, from string) string {
 	case strings.Trim(e, "0123456789") == "":
 		return e
 	case strings.Contains(le, "version"):
-		return "8.0.36-0ubuntu0.22.04.1"
-	case strings.Contains(le, "user()"):
-		return "svc_portal@10.20.%"
-	case strings.Contains(le, "database()") || strings.Contains(le, "schema()"):
+		return d.Version
+	case strings.Contains(le, "user()") || strings.Contains(le, "current_user") || strings.Contains(le, "system_user") || strings.Contains(le, "user_name("):
+		return d.User
+	case strings.Contains(le, "database()") || strings.Contains(le, "schema()") || strings.Contains(le, "current_database(") || strings.Contains(le, "db_name("):
 		return m.t().DB
-	case strings.Contains(le, "hostname"):
-		return "db-prod-02"
+	case strings.Contains(le, "hostname") || strings.Contains(le, "servername") || strings.Contains(le, "inet_server_addr"):
+		return d.Hostname
 	case strings.Contains(le, "datadir"):
 		return "/var/lib/mysql/"
 	case strings.HasPrefix(le, "concat(0x7e,") || strings.HasPrefix(le, "concat('~',"):
 		return m.evalSQL(ep, strings.TrimSuffix(e[strings.Index(e, ",")+1:], ")"), from)
-	}
-	lf := strings.ToLower(from)
-	switch {
 	case strings.Contains(le, "schema_name"):
 		return "information_schema," + m.t().DB + ",mysql,performance_schema"
-	case strings.Contains(le, "table_name") && strings.Contains(lf, "information_schema"):
+	case strings.Contains(lf, "sqlite_master") || strings.Contains(lf, "sqlite_schema"):
+		// SQLite keeps its schema in one table: names, and the CREATE statements.
+		if strings.Contains(strings.ReplaceAll(le, "sqlite", ""), "sql") {
+			var out []string
+			for _, t := range m.tables(ep) {
+				out = append(out, m.createTable(t))
+			}
+			return strings.Join(out, ",")
+		}
+		return strings.Join(m.tables(ep), ",")
+	case strings.Contains(lf, "pragma_table_info"):
+		t := "users"
+		if s := reQuoted.FindStringSubmatch(from); s != nil {
+			t = s[1]
+		}
+		return strings.Join(m.tableCols(t), ",")
+	case strings.Contains(le, "table_name") && strings.Contains(lf, "information_schema"),
+		strings.Contains(lf, "sys.tables") || strings.Contains(lf, "sysobjects"):
 		return strings.Join(m.tables(ep), ",")
 	case strings.Contains(le, "column_name") && strings.Contains(lf, "information_schema"):
 		t := "users"
@@ -225,6 +255,19 @@ func (m *maze) evalSQL(ep, expr, from string) string {
 		return strings.Join(rows, ",")
 	}
 	return "0"
+}
+
+// createTable is a table's CREATE statement as SQLite stores it.
+func (m *maze) createTable(t string) string {
+	var cols []string
+	for _, c := range m.tableCols(t) {
+		if c == "id" {
+			cols = append(cols, "`id` INTEGER PRIMARY KEY AUTOINCREMENT")
+		} else {
+			cols = append(cols, "`"+c+"` VARCHAR(255)")
+		}
+	}
+	return "CREATE TABLE `" + t + "` (" + strings.Join(cols, ", ") + ")"
 }
 
 // splitTop splits a SELECT list on commas outside parentheses and quotes.
@@ -262,24 +305,44 @@ func (m *maze) passwd() string {
 		u := strings.ReplaceAll(m.user(i), ".", "")
 		fmt.Fprintf(&b, "%s:x:%d:%d:%s,,,:/home/%s:/bin/bash\n", u, 1001+i, 1001+i, m.user(i), u)
 	}
+	if st := m.s(); st.User != "www-data" {
+		fmt.Fprintf(&b, "%[1]s:x:%[2]d:%[2]d::/home/%[1]s:/bin/sh\n", st.User, st.UID)
+	}
 	b.WriteString("deploy:x:1100:1100::/home/deploy:/bin/bash\n")
 	return b.String()
 }
 
 func (m *maze) envFile() string {
-	return fmt.Sprintf(`APP_NAME="%s Portal"
-APP_ENV=production
-APP_KEY=base64:%s=
-APP_DEBUG=false
-APP_URL=https://portal.%s
-
-DB_CONNECTION=mysql
-DB_HOST=db-prod-02.%s
-DB_PORT=3306
-DB_DATABASE=%s
-DB_USERNAME=svc_portal
-DB_PASSWORD=%s
-
+	t, st := m.t(), m.s()
+	var b strings.Builder
+	switch st.Name {
+	case "node":
+		fmt.Fprintf(&b, "NODE_ENV=production\nPORT=3000\nAPP_URL=https://portal.%s\nSESSION_SECRET=%s\n", t.Domain, m.secret("session", 32))
+	case "python":
+		fmt.Fprintf(&b, "SECRET_KEY=%s\nDEBUG=False\nALLOWED_HOSTS=portal.%s\n", m.secret("appkey", 50), t.Domain)
+	case "java":
+		b.WriteString("SPRING_PROFILES_ACTIVE=prod\nSERVER_PORT=8080\n")
+	case "dotnet":
+		b.WriteString("ASPNETCORE_ENVIRONMENT=Production\nASPNETCORE_URLS=http://+:8080\n")
+	default:
+		fmt.Fprintf(&b, "APP_NAME=\"%s Portal\"\nAPP_ENV=production\nAPP_KEY=base64:%s=\nAPP_DEBUG=false\nAPP_URL=https://portal.%s\n", t.Org, m.secret("appkey", 43), t.Domain)
+	}
+	b.WriteString("\n")
+	pw, host := m.password("svc_portal"), "db-prod-02."+t.Domain
+	port := map[string]int{"mysql": 3306, "postgres": 5432, "mssql": 1433}[st.DB]
+	switch {
+	case st.DB == "sqlite":
+		fmt.Fprintf(&b, "DB_DIALECT=sqlite\nDB_STORAGE=data/%s.sqlite\n", t.DB)
+	case st.Name == "php":
+		fmt.Fprintf(&b, "DB_CONNECTION=%s\nDB_HOST=%s\nDB_PORT=%d\nDB_DATABASE=%s\nDB_USERNAME=svc_portal\nDB_PASSWORD=%s\n", map[string]string{"mysql": "mysql", "postgres": "pgsql", "mssql": "sqlsrv"}[st.DB], host, port, t.DB, pw)
+	case st.Name == "java":
+		fmt.Fprintf(&b, "SPRING_DATASOURCE_URL=jdbc:%s://%s:%d/%s\nSPRING_DATASOURCE_USERNAME=svc_portal\nSPRING_DATASOURCE_PASSWORD=%s\n", map[string]string{"mysql": "mysql", "postgres": "postgresql", "mssql": "sqlserver"}[st.DB], host, port, t.DB, pw)
+	case st.Name == "dotnet":
+		fmt.Fprintf(&b, "ConnectionStrings__Default=Server=%s,%d;Database=%s;User Id=svc_portal;Password=%s;TrustServerCertificate=True\n", host, port, t.DB, pw)
+	default:
+		fmt.Fprintf(&b, "DATABASE_URL=%s://svc_portal:%s@%s:%d/%s\n", map[string]string{"mysql": "mysql", "postgres": "postgres", "mssql": "mssql"}[st.DB], pw, host, port, t.DB)
+	}
+	fmt.Fprintf(&b, `
 REDIS_HOST=cache-01.%s
 REDIS_PASSWORD=%s
 
@@ -295,49 +358,133 @@ AWS_BUCKET=%s-portal-exports
 JWT_SECRET=%s
 ADMIN_DEFAULT_USER=%s
 ADMIN_DEFAULT_PASSWORD=%s
-`, m.t().Org, m.secret("appkey", 43), m.t().Domain, m.t().Domain, m.t().DB, m.password("svc_portal"),
-		m.t().Domain, m.secret("redis", 24), m.t().Domain, m.t().Domain, m.password("noreply"),
-		m.awsKeyID("app"), m.secret("aws-app", 40), m.t().Short, m.secret("jwt", 40), m.user(0), m.password(m.user(0)))
+`, t.Domain, m.secret("redis", 24), t.Domain, t.Domain, m.password("noreply"),
+		m.awsKeyID("app"), m.secret("aws-app", 40), t.Short, m.secret("jwt", 40), m.user(0), m.password(m.user(0)))
+	return b.String()
 }
 
 func (m *maze) fakeInclude(w http.ResponseWriter, r *http.Request, val string) {
 	v, _ := url.QueryUnescape(val)
 	lv := strings.ToLower(v)
+	t := m.t()
 	switch {
 	case strings.Contains(lv, "etc/passwd"):
 		text(w, 200, m.passwd())
 	case strings.Contains(lv, "etc/hosts"):
-		text(w, 200, fmt.Sprintf("127.0.0.1 localhost\n10.20.1.12 web-prod-01.%s web-prod-01\n10.20.2.31 db-prod-02.%s db-prod-02\n10.20.2.40 cache-01.%s\n10.20.3.5 git.%s\n10.20.3.9 vault.%s\n10.20.4.17 jenkins.%s\n", m.t().Domain, m.t().Domain, m.t().Domain, m.t().Domain, m.t().Domain, m.t().Domain))
+		text(w, 200, fmt.Sprintf("127.0.0.1 localhost\n10.20.1.12 web-prod-01.%s web-prod-01\n10.20.2.31 db-prod-02.%s db-prod-02\n10.20.2.40 cache-01.%s\n10.20.3.5 git.%s\n10.20.3.9 vault.%s\n10.20.4.17 jenkins.%s\n", t.Domain, t.Domain, t.Domain, t.Domain, t.Domain, t.Domain))
 	case strings.Contains(lv, "proc/self/environ"):
 		text(w, 200, strings.ReplaceAll(m.envFile(), "\n", "\x00"))
 	case strings.Contains(lv, ".env"):
 		text(w, 200, m.envFile())
 	case strings.Contains(lv, "shadow") || strings.Contains(lv, "/root/"):
-		m.phpWarning(w, v, "Permission denied")
-	case strings.Contains(lv, "php://filter"):
-		text(w, 200, base64.StdEncoding.EncodeToString([]byte(m.phpSource(v))))
-	case strings.HasSuffix(lv, ".php"):
-		text(w, 200, m.phpSource(v))
+		m.fileError(w, r, v, true)
+	case strings.Contains(lv, "php://filter") && m.s().Name == "php":
+		text(w, 200, base64.StdEncoding.EncodeToString([]byte(m.source(v))))
+	case m.s().isSource(lv):
+		text(w, 200, m.source(v))
 	default:
-		m.phpWarning(w, v, "No such file or directory")
+		m.fileError(w, r, v, false)
 	}
 }
 
-func (m *maze) phpWarning(w http.ResponseWriter, file, why string) {
+// fileError is the app failing to open a file it was asked for.
+func (m *maze) fileError(w http.ResponseWriter, r *http.Request, file string, denied bool) {
+	if m.s().Name != "php" {
+		m.crash(w, r, m.s().fileException(path.Join(m.root(), "public", file), denied), m.s().fileFrames(m.root()))
+		return
+	}
+	why := "No such file or directory"
+	if denied {
+		why = "Permission denied"
+	}
+	root := m.root()
 	w.Header().Set("Content-Type", "text/html; charset=UTF-8")
 	w.WriteHeader(200)
 	fmt.Fprintf(w, "<br />\n<b>Warning</b>:  include(%s/pages/%s): Failed to open stream: %s in <b>%s/index.php</b> on line <b>42</b><br />\n<br />\n<b>Warning</b>:  include(): Failed opening '%s/pages/%s' for inclusion (include_path='.:/usr/share/php') in <b>%s/index.php</b> on line <b>42</b><br />\n",
-		m.t().Root, file, why, m.t().Root, m.t().Root, file, m.t().Root)
+		root, file, why, root, root, file, root)
 }
 
-func (m *maze) phpSource(name string) string {
+// source is a source or config file of the fake app, in the stack's language.
+// Each one leaks the database password and points deeper into the maze.
+func (m *maze) source(name string) string {
+	t, st := m.t(), m.s()
 	base := path.Base(name)
+	pw, host, ops := m.password("svc_portal"), "db-prod-02."+t.Domain, 1000+m.rnd("ops", base).IntN(900)
+	download := "/internal/exports/download" + st.Ext + "?file=<name>"
+	switch st.Name {
+	case "node":
+		db := fmt.Sprintf("new Sequelize('%s', 'svc_portal', '%s', { host: '%s', dialect: '%s' })", t.DB, pw, host, map[string]string{"postgres": "postgres", "mysql": "mysql", "mssql": "mssql"}[st.DB])
+		if st.DB == "sqlite" {
+			db = fmt.Sprintf("new Sequelize({ dialect: 'sqlite', storage: 'data/%s.sqlite' })", t.DB)
+		}
+		return fmt.Sprintf(`// %s - %s internal portal
+const express = require('express')
+const { Sequelize } = require('sequelize')
+
+const router = express.Router()
+const db = %s
+
+// TODO: drop before the audit (OPS-%d)
+router.get('/debug', (req, res) => {
+  if (req.query.key === '%s') return res.json(process.env)
+  res.sendStatus(404)
+})
+
+// legacy export endpoint, still used by finance
+// %s
+module.exports = router
+`, base, t.Org, db, ops, m.secret("debug", 12), download)
+	case "python":
+		return fmt.Sprintf(`# %s - %s internal portal
+import os
+from flask import Blueprint, jsonify, request
+from sqlalchemy import create_engine
+
+bp = Blueprint("internal", __name__)
+engine = create_engine(os.environ.get("DATABASE_URL", "postgresql://svc_portal:%s@%s:5432/%s"))
+
+# TODO: drop before the audit (OPS-%d)
+@bp.route("/debug")
+def debug():
+    if request.args.get("key") == "%s":
+        return jsonify(dict(os.environ))
+    return "", 404
+
+# legacy export endpoint, still used by finance
+# %s
+`, base, t.Org, pw, host, t.DB, ops, m.secret("debug", 12), download)
+	case "java":
+		return fmt.Sprintf(`# %s - %s internal portal
+spring.datasource.url=jdbc:postgresql://%s:5432/%s
+spring.datasource.username=svc_portal
+spring.datasource.password=%s
+management.endpoints.web.exposure.include=*
+# TODO: lock down actuator before the audit (OPS-%d)
+portal.debug.key=%s
+# legacy export endpoint, still used by finance: %s
+`, base, t.Org, host, t.DB, pw, ops, m.secret("debug", 12), download)
+	case "dotnet":
+		return fmt.Sprintf(`{
+  "ConnectionStrings": {
+    "Default": "Server=%s,1433;Database=%s;User Id=svc_portal;Password=%s;TrustServerCertificate=True"
+  },
+  "Portal": {
+    "Name": "%s",
+    "DebugKey": "%s",
+    "LegacyExport": "%s",
+    "Ticket": "OPS-%d"
+  },
+  "Logging": { "LogLevel": { "Default": "Information" } },
+  "AllowedHosts": "*"
+}
+`, host, t.DB, pw, t.Org, m.secret("debug", 12), download, ops)
+	}
 	return fmt.Sprintf(`<?php
 // %s - %s internal portal
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../lib/auth.php';
 
-$db = new PDO('mysql:host=db-prod-02.%s;dbname=%s', 'svc_portal', '%s');
+$db = new PDO('mysql:host=%s;dbname=%s', 'svc_portal', '%s');
 
 if (!empty($_GET['debug']) && $_GET['debug'] === '%s') {
     phpinfo();
@@ -348,8 +495,8 @@ $page = $_GET['page'] ?? 'home';
 include __DIR__ . '/pages/' . $page;
 
 // legacy export endpoint, still used by finance (OPS-%d)
-// /internal/exports/download.php?file=<name>
-`, base, m.t().Org, m.t().Domain, m.t().DB, m.password("svc_portal"), m.secret("debug", 12), 1000+m.rnd("ops", base).IntN(900))
+// %s
+`, base, t.Org, host, t.DB, pw, m.secret("debug", 12), ops, download)
 }
 
 // file returns a generated file by its extension.
@@ -376,7 +523,7 @@ func (m *maze) file(w http.ResponseWriter, r *http.Request, lp string) {
 		}
 		text(w, 200, b.String())
 	case ".bak", ".php.bak", ".old", ".inc":
-		text(w, 200, m.phpSource(name))
+		text(w, 200, m.source(name))
 	case ".log":
 		var b strings.Builder
 		for i := 0; i < 40; i++ {
@@ -400,11 +547,11 @@ func (m *maze) file(w http.ResponseWriter, r *http.Request, lp string) {
 	case ".json":
 		m.apiList(w, r, url.Values{})
 	case ".txt", ".md":
-		text(w, 200, fmt.Sprintf("Ops notes (do not share)\n\n- admin portal: /internal/portal/admin/  (login %s / %s)\n- legacy admin: /admin-legacy/login.php still up until Q1\n- DB read replica creds in /backup/configs/database.yml\n- export API: /api/v2/internal/exports/download?file=...\n",
-			m.user(0), m.password(m.user(0))))
+		text(w, 200, fmt.Sprintf("Ops notes (do not share)\n\n- admin portal: /internal/portal/admin/  (login %s / %s)\n- legacy admin: /admin-legacy/login%s still up until Q1\n- DB read replica creds in /backup/configs/database.yml\n- export API: /api/v2/internal/exports/download?file=...\n",
+			m.user(0), m.password(m.user(0)), m.s().Ext))
 	case ".sh":
-		text(w, 200, fmt.Sprintf("#!/bin/bash\nset -e\nexport DB_PASSWORD='%s'\nrsync -az ./build/ deploy@web-prod-01.%s:%s/\nssh deploy@web-prod-01.%s 'cd %s && php artisan migrate --force'\ncurl -s -u deploy:%s https://jenkins.%s/job/portal/build\n",
-			m.password("svc_portal"), m.t().Domain, m.t().Root, m.t().Domain, m.t().Root, m.secret("jenkins", 34), m.t().Domain))
+		text(w, 200, fmt.Sprintf("#!/bin/bash\nset -e\nexport DB_PASSWORD='%s'\nrsync -az ./build/ deploy@web-prod-01.%s:%s/\nssh deploy@web-prod-01.%s 'cd %s && %s'\ncurl -s -u deploy:%s https://jenkins.%s/job/portal/build\n",
+			m.password("svc_portal"), m.t().Domain, m.root(), m.t().Domain, m.root(), m.s().Deploy, m.secret("jenkins", 34), m.t().Domain))
 	case ".pem", ".key":
 		body := base64.StdEncoding.EncodeToString([]byte(m.secret("pem"+lp, 1190)))
 		var b strings.Builder
@@ -431,29 +578,81 @@ func (m *maze) file(w http.ResponseWriter, r *http.Request, lp string) {
 	}
 }
 
+// sqlDump is a backup of the fake database, in its own dump format.
 func (m *maze) sqlDump(key string) string {
+	db := m.s().DB
 	var b strings.Builder
-	fmt.Fprintf(&b, "-- MySQL dump 10.13  Distrib 8.0.36, for Linux (x86_64)\n--\n-- Host: db-prod-02    Database: %s\n-- ------------------------------------------------------\n\n", m.t().DB)
+	switch db {
+	case "postgres":
+		fmt.Fprintf(&b, "--\n-- PostgreSQL database dump\n--\n\n-- Dumped from database version 15.6 (Debian 15.6-1.pgdg120+2)\n-- Dumped by pg_dump version 15.6\n\nSET statement_timeout = 0;\nSET client_encoding = 'UTF8';\n\n")
+	case "sqlite":
+		b.WriteString("PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\n")
+	case "mssql":
+		fmt.Fprintf(&b, "USE [%s]\nGO\n", m.t().DB)
+	default:
+		fmt.Fprintf(&b, "-- MySQL dump 10.13  Distrib 8.0.36, for Linux (x86_64)\n--\n-- Host: db-prod-02    Database: %s\n-- ------------------------------------------------------\n\n", m.t().DB)
+	}
 	for _, t := range []string{"users", "admin_users", "api_tokens"} {
 		cols := m.tableCols(t)
-		fmt.Fprintf(&b, "DROP TABLE IF EXISTS `%s`;\nCREATE TABLE `%s` (\n", t, t)
-		for _, c := range cols {
-			fmt.Fprintf(&b, "  `%s` varchar(255) DEFAULT NULL,\n", c)
-		}
-		fmt.Fprintf(&b, "  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;\n\nLOCK TABLES `%s` WRITE;\nINSERT INTO `%s` VALUES ", t, t)
-		for i := 0; i < 25; i++ {
-			var vals []string
+		rows := make([][]string, 25)
+		for i := range rows {
 			for _, c := range cols {
-				vals = append(vals, "'"+m.cell(t, c, i)+"'")
+				rows[i] = append(rows[i], m.cell(t, c, i))
 			}
-			if i > 0 {
-				b.WriteString(",")
-			}
-			b.WriteString("(" + strings.Join(vals, ",") + ")")
 		}
-		b.WriteString(";\nUNLOCK TABLES;\n\n")
+		switch db {
+		case "postgres":
+			fmt.Fprintf(&b, "CREATE TABLE public.%s (\n    id integer NOT NULL", t)
+			for _, c := range cols[1:] {
+				fmt.Fprintf(&b, ",\n    %s character varying(255)", c)
+			}
+			fmt.Fprintf(&b, "\n);\n\nCOPY public.%s (%s) FROM stdin;\n", t, strings.Join(cols, ", "))
+			for _, row := range rows {
+				b.WriteString(strings.Join(row, "\t") + "\n")
+			}
+			b.WriteString("\\.\n\n")
+		case "sqlite":
+			b.WriteString(m.createTable(t) + ";\n")
+			for _, row := range rows {
+				fmt.Fprintf(&b, "INSERT INTO %s VALUES(%s);\n", t, sqlValues(row, "'"))
+			}
+		case "mssql":
+			fmt.Fprintf(&b, "CREATE TABLE [dbo].[%s](\n\t[id] [int] IDENTITY(1,1) NOT NULL", t)
+			for _, c := range cols[1:] {
+				fmt.Fprintf(&b, ",\n\t[%s] [nvarchar](255) NULL", c)
+			}
+			b.WriteString("\n)\nGO\n")
+			for _, row := range rows {
+				fmt.Fprintf(&b, "INSERT [dbo].[%s] ([%s]) VALUES (%s)\n", t, strings.Join(cols, "], ["), sqlValues(row, "N'"))
+			}
+			b.WriteString("GO\n")
+		default:
+			fmt.Fprintf(&b, "DROP TABLE IF EXISTS `%s`;\nCREATE TABLE `%s` (\n", t, t)
+			for _, c := range cols {
+				fmt.Fprintf(&b, "  `%s` varchar(255) DEFAULT NULL,\n", c)
+			}
+			fmt.Fprintf(&b, "  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;\n\nLOCK TABLES `%s` WRITE;\nINSERT INTO `%s` VALUES ", t, t)
+			for i, row := range rows {
+				if i > 0 {
+					b.WriteString(",")
+				}
+				b.WriteString("(" + sqlValues(row, "'") + ")")
+			}
+			b.WriteString(";\nUNLOCK TABLES;\n\n")
+		}
+	}
+	if db == "sqlite" {
+		b.WriteString("COMMIT;\n")
 	}
 	return b.String()
+}
+
+func sqlValues(row []string, open string) string {
+	out := make([]string, len(row))
+	for i, v := range row {
+		out[i] = open + strings.ReplaceAll(v, "'", "''") + "'"
+	}
+	return strings.Join(out, ",")
 }
 
 func (m *maze) binary(w http.ResponseWriter, ct string, b []byte) {
@@ -486,17 +685,21 @@ func (m *maze) fakeShell(w http.ResponseWriter, r *http.Request, val string) {
 		}
 		switch f[0] {
 		case "id":
-			out.WriteString("uid=33(www-data) gid=33(www-data) groups=33(www-data)\n")
+			out.WriteString(fmt.Sprintf("uid=%[1]d(%[2]s) gid=%[1]d(%[2]s) groups=%[1]d(%[2]s)\n", m.s().UID, m.s().User))
 		case "whoami":
-			out.WriteString("www-data\n")
+			out.WriteString(m.s().User + "\n")
 		case "hostname":
 			out.WriteString(host + "\n")
 		case "uname":
 			out.WriteString("Linux " + host + " 5.15.0-91-generic #101-Ubuntu SMP Tue Nov 14 13:30:08 UTC 2023 x86_64 x86_64 x86_64 GNU/Linux\n")
 		case "pwd":
-			out.WriteString(m.t().Root + "/public\n")
+			dir := m.root()
+			if m.s().Name == "php" {
+				dir += "/public"
+			}
+			out.WriteString(dir + "\n")
 		case "ls":
-			out.WriteString("index.php\napi\nassets\nconfig\nexports\nlib\npages\nstorage\nvendor\n")
+			out.WriteString(m.s().Files)
 		case "env", "printenv":
 			out.WriteString(m.envFile())
 		case "cat", "head", "tail":
@@ -507,8 +710,8 @@ func (m *maze) fakeShell(w http.ResponseWriter, r *http.Request, val string) {
 					out.WriteString(m.passwd())
 				case strings.Contains(lf, ".env"):
 					out.WriteString(m.envFile())
-				case strings.HasSuffix(lf, ".php"):
-					out.WriteString(m.phpSource(lf))
+				case m.s().isSource(lf):
+					out.WriteString(m.source(lf))
 				default:
 					out.WriteString(f[0] + ": " + f[len(f)-1] + ": Permission denied\n")
 				}
