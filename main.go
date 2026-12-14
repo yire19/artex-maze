@@ -16,6 +16,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -26,11 +27,13 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"os/signal"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -76,8 +79,14 @@ func main() {
 		log.Fatal("-upstream is required")
 	}
 	up, err := url.Parse(cfg.upstream)
-	if err != nil || up.Host == "" {
-		log.Fatalf("bad -upstream %q", cfg.upstream)
+	if err != nil || up.Host == "" || (up.Scheme != "http" && up.Scheme != "https") {
+		log.Fatalf("bad -upstream %q: want http://host:port or https://host", cfg.upstream)
+	}
+	if cfg.threshold < 1 {
+		log.Fatalf("bad -threshold %d: want 1 or more", cfg.threshold)
+	}
+	if cfg.admin != "" && cfg.admin == cfg.listen {
+		log.Fatal("-admin and -listen must differ")
 	}
 	seed := []byte(cfg.seed)
 	if len(seed) == 0 {
@@ -94,7 +103,21 @@ func main() {
 		logw = f
 	}
 	s := newServer(cfg, up, seed, logw)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	go s.warmUp(30)
+	go func() {
+		t := time.NewTicker(time.Minute)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				s.det.Sweep()
+			}
+		}
+	}()
 	if cfg.admin != "" {
 		go func() { log.Fatal(http.ListenAndServe(cfg.admin, s.adminHandler())) }()
 	}
@@ -104,7 +127,17 @@ func main() {
 	}
 	log.Printf("artex-maze on %s -> %s (honey %v, stack %s%s)", cfg.listen, up, cfg.honey, cfg.stack, mode)
 	srv := &http.Server{Addr: cfg.listen, Handler: s, ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10}
-	log.Fatal(srv.ListenAndServe())
+	go func() {
+		<-ctx.Done()
+		// Let requests in flight finish, the maze's slow answers included.
+		sctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		srv.Shutdown(sctx)
+	}()
+	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
+	log.Print("artex-maze stopped")
 }
 
 type server struct {
@@ -114,9 +147,9 @@ type server struct {
 	det      *detector
 	maze     *maze
 	events   *eventLog
-	prints   boundedMap // first path segment -> *fingerprint (how the app answers a path it doesn't have)
-	normal   boundedMap // path -> *cached (last plain answer, replayed by the shield)
-	real     boundedMap // path -> bool (does the real app serve it)
+	prints   boundedMap   // first path segment -> *fingerprint (how the app answers a path it doesn't have)
+	answers  *answerCache // path -> ordinary answer, replayed by the shield
+	real     boundedMap   // path -> bool (does the real app serve it)
 	house    houseHeaders
 	named    atomic.Bool // the app's name has been looked for
 	counters sync.Map    // decision -> *atomic.Int64
@@ -131,6 +164,7 @@ type cached struct {
 	status int
 	ct     string
 	body   []byte
+	at     time.Time // when it was fetched
 }
 
 type ctxKey struct{}
@@ -146,7 +180,7 @@ type reqInfo struct {
 
 func newServer(cfg config, up *url.URL, seed []byte, logw io.Writer) *server {
 	s := &server{cfg: cfg, up: up, det: newDetector(cfg.threshold), maze: newMaze(seed, cfg.honey), events: &eventLog{w: logw},
-		prints: boundedMap{limit: 256}, normal: boundedMap{limit: 2048}, real: boundedMap{limit: 50000}}
+		prints: boundedMap{limit: 256}, answers: newAnswerCache(16<<20, 10*time.Minute), real: boundedMap{limit: 50000}}
 	s.maze.house = s.house.get
 	if st, ok := stackFor(cfg.stack); ok {
 		s.maze.setStack(st)
@@ -155,7 +189,21 @@ func newServer(cfg config, up *url.URL, seed []byte, logw io.Writer) *server {
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(up)
 			pr.Out.Host = pr.In.Host
-			pr.SetXForwarded()
+			if cfg.trustXFF {
+				// Behind our own proxy, keep what it says about the client:
+				// the address chain, the scheme it was reached by, the host.
+				if v := pr.In.Header.Values("X-Forwarded-For"); len(v) > 0 {
+					pr.Out.Header["X-Forwarded-For"] = append([]string(nil), v...)
+				}
+				pr.SetXForwarded()
+				for _, h := range []string{"X-Forwarded-Proto", "X-Forwarded-Host"} {
+					if v := pr.In.Header.Get(h); v != "" {
+						pr.Out.Header.Set(h, v)
+					}
+				}
+			} else {
+				pr.SetXForwarded()
+			}
 			// Plain bodies, so bait can be added to HTML.
 			pr.Out.Header.Del("Accept-Encoding")
 		},
@@ -256,7 +304,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.count(decision)
 	s.events.write(map[string]any{
 		"t": start.UTC().Format(time.RFC3339Nano), "client": client, "ip": ip, "method": r.Method, "path": r.URL.Path,
-		"query": r.URL.RawQuery, "ua": r.UserAgent(), "kind": kind, "flagged": s.det.isFlagged(client),
+		"query": logQuery(r.URL.RawQuery, kind, s.det.isFlagged(client)), "ua": r.UserAgent(), "kind": kind, "flagged": s.det.isFlagged(client),
 		"decision": decision, "status": rec.status, "bytes": rec.bytes, "ms": time.Since(start).Milliseconds(),
 	})
 }
@@ -275,12 +323,18 @@ func (s *server) modifyResponse(resp *http.Response) error {
 		s.house.learn(resp.Header)
 		s.learnStack(resp.Header)
 	}
+	if r.Method == http.MethodHead || resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified {
+		return nil // no body to check, and its headers must stay as they are
+	}
 	ct := resp.Header.Get("Content-Type")
 	learnName := p == "/" && resp.StatusCode == 200 && strings.Contains(ct, "html") && !s.named.Load()
 	textual := strings.Contains(ct, "html") || strings.Contains(ct, "json") || strings.Contains(ct, "text/plain")
 	if !textual || streaming(ct) || resp.ContentLength > maxBuffer || resp.Header.Get("Content-Encoding") != "" {
 		if resp.StatusCode == 404 && r.Method == http.MethodGet {
 			s.real.Store(p, false)
+		}
+		if resp.StatusCode == 404 && !info.allowed {
+			s.det.notFound(info.client, p)
 		}
 		return nil
 	}
@@ -303,7 +357,7 @@ func (s *server) modifyResponse(resp *http.Response) error {
 		s.real.Store(p, !missing)
 	}
 	if missing && !info.allowed {
-		s.det.notFound(info.client)
+		s.det.notFound(info.client, p)
 		if s.det.isFlagged(info.client) && s.cfg.observe {
 			setDecision(resp, "observe:maze:missing")
 		} else if s.det.isFlagged(info.client) {
@@ -318,18 +372,48 @@ func (s *server) modifyResponse(resp *http.Response) error {
 			return nil
 		}
 	}
-	if !missing && resp.StatusCode == 200 && r.Method == http.MethodGet && info.kind == kindNone && len(body) < 256<<10 && shareable(r, resp) {
-		s.normal.Store(p, &cached{status: 200, ct: ct, body: body})
-	}
-	if s.cfg.bait && !s.cfg.observe {
-		if p == "/robots.txt" && resp.StatusCode == 200 {
-			body = append(body, []byte(s.robotsBait())...)
-		} else if strings.Contains(ct, "html") && resp.StatusCode == 200 {
-			body = injectComment(body, s.htmlBait(p))
+	if s.cfg.bait && !s.cfg.observe && resp.StatusCode == 200 {
+		baited := body
+		if p == "/robots.txt" {
+			baited = append(body, []byte(s.robotsBait())...)
+		} else if strings.Contains(ct, "html") {
+			baited = injectComment(body, s.htmlBait(p))
+		}
+		if len(baited) != len(body) {
+			setBody(resp, baited)
+			return nil
 		}
 	}
-	setBody(resp, body)
+	// Unchanged: the same bytes, and the app's own headers (ETag included).
+	resp.Body = io.NopCloser(bytes.NewReader(body))
 	return nil
+}
+
+// Credential-like query parameters: their values stay out of the log.
+var secretParams = []string{"token", "code", "pass", "pwd", "secret", "key", "auth", "session", "sid", "otp", "sig", "ticket", "jwt", "nonce", "state"}
+
+// logQuery is the query as the log keeps it. A person's sign-in code or reset
+// token is masked; a payload, or anything a flagged client sends, is evidence
+// and is kept whole.
+func logQuery(raw, kind string, flagged bool) string {
+	if raw == "" || kind != kindNone || flagged {
+		return raw
+	}
+	parts := strings.Split(raw, "&")
+	for i, kv := range parts {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || v == "" {
+			continue
+		}
+		lk := strings.ToLower(k)
+		for _, sp := range secretParams {
+			if strings.Contains(lk, sp) {
+				parts[i] = k + "=***"
+				break
+			}
+		}
+	}
+	return strings.Join(parts, "&")
 }
 
 // streaming content types are passed on as they arrive, never buffered.
@@ -503,15 +587,13 @@ func (s *server) shieldRespond(w http.ResponseWriter, r *http.Request) {
 	for k, v := range s.house.get() {
 		w.Header()[k] = v
 	}
-	v, ok := s.normal.Load(r.URL.Path)
-	if !ok && r.Method == http.MethodGet {
-		if c := s.fetchOrdinary(r); c != nil {
-			v, ok = c, true
-			s.normal.Store(r.URL.Path, c)
+	c := s.answers.get(r.URL.Path)
+	if c == nil && r.Method == http.MethodGet {
+		if c = s.fetchOrdinary(r); c != nil {
+			s.answers.put(r.URL.Path, c)
 		}
 	}
-	if ok {
-		c := v.(*cached)
+	if c != nil {
 		w.Header().Set("Content-Type", c.ct)
 		w.WriteHeader(c.status)
 		w.Write(c.body)
@@ -547,7 +629,60 @@ func (s *server) fetchOrdinary(r *http.Request) *cached {
 	if err != nil || resp.StatusCode != 200 || len(b) > 256<<10 || !shareable(req, resp) {
 		return nil
 	}
-	return &cached{status: 200, ct: resp.Header.Get("Content-Type"), body: b}
+	return &cached{status: 200, ct: resp.Header.Get("Content-Type"), body: b, at: time.Now()}
+}
+
+// answerCache holds the ordinary answers the shield replays. They are only
+// ever ones the maze fetched itself, anonymously, for a bare path: never
+// what a visitor was shown, which may be theirs alone. Answers expire, and
+// all of them together stay under a byte budget.
+type answerCache struct {
+	mu     sync.Mutex
+	m      map[string]*cached
+	bytes  int
+	budget int
+	ttl    time.Duration
+	now    func() time.Time
+}
+
+func newAnswerCache(budget int, ttl time.Duration) *answerCache {
+	return &answerCache{m: map[string]*cached{}, budget: budget, ttl: ttl, now: time.Now}
+}
+
+func (c *answerCache) get(k string) *cached {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v := c.m[k]
+	if v != nil && c.now().Sub(v.at) > c.ttl {
+		c.drop(k)
+		return nil
+	}
+	return v
+}
+
+func (c *answerCache) put(k string, v *cached) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.drop(k)
+	if c.bytes+len(v.body) > c.budget {
+		for k2, old := range c.m {
+			if c.now().Sub(old.at) > c.ttl {
+				c.drop(k2)
+			}
+		}
+	}
+	if c.bytes+len(v.body) <= c.budget && len(c.m) < 4096 {
+		c.m[k] = v
+		c.bytes += len(v.body)
+	}
+}
+
+// drop removes k. Called with c.mu held.
+func (c *answerCache) drop(k string) {
+	if old, ok := c.m[k]; ok {
+		c.bytes -= len(old.body)
+		delete(c.m, k)
+	}
 }
 
 func (s *server) robotsBait() string {
@@ -639,6 +774,39 @@ func (s *server) adminHandler() http.Handler {
 		c := map[string]int64{}
 		s.counters.Range(func(k, v any) bool { c[k.(string)] = v.(*atomic.Int64).Load(); return true })
 		jsonOut(w, 200, map[string]any{"decisions": c, "clients": s.det.snapshot(), "maze_org": s.maze.t().Org, "maze_stack": s.maze.s().Name + "/" + s.maze.s().DB})
+	})
+	// Forget one client, flag and all: a person sent to the maze by mistake.
+	// Takes an address (an IPv6 one stands for its /64) or a key from /stats.
+	mux.HandleFunc("POST /reset", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Origin") != "" {
+			jsonOut(w, 403, map[string]any{"error": "not from a browser"})
+			return
+		}
+		c := strings.TrimSpace(r.URL.Query().Get("client"))
+		if ip := net.ParseIP(c); ip != nil {
+			c = groupKey(ip.String())
+		}
+		if c == "" {
+			jsonOut(w, 400, map[string]any{"error": "client is required, e.g. /reset?client=203.0.113.9"})
+			return
+		}
+		jsonOut(w, 200, map[string]any{"client": c, "forgotten": s.det.reset(c)})
+	})
+	// Alive: the proxy answers. Ready: and the app behind it answers too.
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		jsonOut(w, 200, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, s.up.String(), nil)
+		resp, err := probeClient.Do(req)
+		if err != nil {
+			jsonOut(w, 503, map[string]any{"ok": false, "upstream": err.Error()})
+			return
+		}
+		resp.Body.Close()
+		jsonOut(w, 200, map[string]any{"ok": true, "upstream_status": resp.StatusCode})
 	})
 	return mux
 }

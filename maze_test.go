@@ -29,6 +29,7 @@ import (
 type spa struct {
 	mu   sync.Mutex
 	seen []string
+	hdr  http.Header // the last request to /echo
 }
 
 func (a *spa) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -47,6 +48,17 @@ func (a *spa) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} else {
 			io.WriteString(w, `{"user":{}}`)
 		}
+	case r.URL.Path == "/echo":
+		a.mu.Lock()
+		a.hdr = r.Header.Clone()
+		a.mu.Unlock()
+		w.Header().Set("Content-Type", "text/plain")
+		io.WriteString(w, "ok")
+	case r.URL.Path == "/data.json":
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", `"data-v1"`)
+		w.Header().Set("Cache-Control", "public, max-age=60")
+		io.WriteString(w, `{"items":[1,2,3]}`)
 	case r.URL.Path == "/upload":
 		n, _ := io.Copy(io.Discard, r.Body)
 		w.Header().Set("Content-Type", "text/plain")
@@ -68,6 +80,7 @@ func (a *spa) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "<h1>Error: Unexpected path: "+r.URL.Path+"</h1>")
 	default:
 		w.Header().Set("Content-Type", "text/html; charset=UTF-8")
+		w.Header().Set("ETag", `"home-v1"`)
 		io.WriteString(w, "<html><head><title>OWASP Juice Shop</title></head><body><app-root></app-root></body></html>")
 	}
 }
@@ -1017,5 +1030,219 @@ func TestOpsConsolesOpenOnlyToTheirPuzzle(t *testing.T) {
 	m.serve(rec, httptest.NewRequest("GET", opsBase+"no-such-console/", nil), nil, kindNone)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Index of") {
 		t.Fatalf("unknown console: %d", rec.Code)
+	}
+}
+
+func TestOccasionalMissesNeverFlag(t *testing.T) {
+	d := newDetector(6)
+	now := time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC)
+	d.now = func() time.Time { return now }
+	// One stale bookmark, every day for two months.
+	for range 60 {
+		d.observe("10.0.0.1", "GET", "/old-link", "", browser, nil, nil)
+		d.notFound("10.0.0.1", "/old-link")
+		now = now.Add(24 * time.Hour)
+	}
+	// A whole office behind one address keeps loading the same broken image.
+	for range 500 {
+		d.observe("10.0.0.2", "GET", "/img/logo-2019.png", "", browser, nil, nil)
+		d.notFound("10.0.0.2", "/img/logo-2019.png")
+		now = now.Add(time.Second)
+	}
+	// Someone wanders through a few dead links an hour, all day.
+	for i := range 100 {
+		p := fmt.Sprintf("/blog/%d", i)
+		d.observe("10.0.0.3", "GET", p, "", browser, nil, nil)
+		d.notFound("10.0.0.3", p)
+		now = now.Add(15 * time.Minute)
+	}
+	for _, c := range []string{"10.0.0.1", "10.0.0.2", "10.0.0.3"} {
+		if d.isFlagged(c) {
+			t.Errorf("%s flagged: %v", c, d.clients[c].Reasons)
+		}
+	}
+	// A scanner walking a word list is still caught within a minute.
+	for i := range 20 {
+		p := fmt.Sprintf("/backup-%d.zip", i)
+		d.observe("10.0.0.9", "GET", p, "", browser, nil, nil)
+		d.notFound("10.0.0.9", p)
+		now = now.Add(2 * time.Second)
+	}
+	if !d.isFlagged("10.0.0.9") {
+		t.Errorf("enumeration not caught: score %d", d.clients["10.0.0.9"].Score)
+	}
+}
+
+func TestProbePathsTheAppHasDontCount(t *testing.T) {
+	d := newDetector(6)
+	// A monitor polling the app's own Spring actuator all day.
+	for range 1000 {
+		d.observe("10.0.0.5", "GET", "/actuator/health", "", "Prometheus/2.53", nil, nil)
+	}
+	if d.isFlagged("10.0.0.5") {
+		t.Fatalf("monitor flagged: %v", d.clients["10.0.0.5"].Reasons)
+	}
+	for _, p := range []string{"/actuator/env", "/.git/config", "/phpmyadmin"} {
+		d.notFound("10.0.0.6", p)
+	}
+	if !d.isFlagged("10.0.0.6") {
+		t.Fatalf("missing probe paths should count: %v", d.clients["10.0.0.6"].Reasons)
+	}
+}
+
+func TestScoresFadeAndQuietClientsStartOver(t *testing.T) {
+	d := newDetector(6)
+	now := time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC)
+	d.now = func() time.Time { return now }
+	for i := range 13 { // 5 past the allowance: score 5, one short
+		d.notFound("10.0.0.1", fmt.Sprintf("/x%d", i))
+	}
+	if got := d.clients["10.0.0.1"].Score; got != 5 {
+		t.Fatalf("score %d, want 5", got)
+	}
+	now = now.Add(30 * time.Minute)
+	d.observe("10.0.0.1", "GET", "/", "", browser, nil, nil)
+	if got := d.clients["10.0.0.1"].Score; got != 2 {
+		t.Fatalf("score after 30 quiet minutes %d, want 2", got)
+	}
+
+	d.observe("10.0.0.2", "GET", "/", "", "sqlmap/1.8", nil, nil)
+	if !d.isFlagged("10.0.0.2") {
+		t.Fatal("sqlmap not flagged")
+	}
+	now = now.Add(30 * time.Minute)
+	if !d.isFlagged("10.0.0.2") {
+		t.Fatal("a flag must not fade while the client is active")
+	}
+	now = now.Add(61 * time.Minute)
+	if d.isFlagged("10.0.0.2") {
+		t.Fatal("a client quiet for over an hour should start over")
+	}
+	if _, flagged := d.observe("10.0.0.2", "GET", "/", "", browser, nil, nil); flagged {
+		t.Fatal("came back flagged after starting over")
+	}
+	d.Sweep()
+	now = now.Add(2 * time.Hour)
+	d.Sweep()
+	if len(d.clients) != 0 {
+		t.Fatalf("sweep kept %d quiet clients", len(d.clients))
+	}
+}
+
+func TestAdminResetsAClient(t *testing.T) {
+	s, _, front := setup(t)
+	get(t, front.URL, "/", "sqlmap/1.8")
+	if !s.det.isFlagged("127.0.0.1") {
+		t.Fatal("sqlmap not flagged")
+	}
+	admin := httptest.NewServer(s.adminHandler())
+	defer admin.Close()
+	req, _ := http.NewRequest("POST", admin.URL+"/reset?client=127.0.0.1", nil)
+	req.Header.Set("Origin", "https://evil.example")
+	resp, _ := http.DefaultClient.Do(req)
+	resp.Body.Close()
+	if resp.StatusCode != 403 || !s.det.isFlagged("127.0.0.1") {
+		t.Fatalf("a browser page reset a client: %d", resp.StatusCode)
+	}
+	resp, _ = http.Post(admin.URL+"/reset?client=127.0.0.1", "", nil)
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(b), `"forgotten": true`) || s.det.isFlagged("127.0.0.1") {
+		t.Fatalf("reset failed: %s", b)
+	}
+	if code, body := get(t, front.URL, "/", browser); code != 200 || !strings.Contains(body, "app-root") {
+		t.Fatalf("after reset the real app should answer: %d", code)
+	}
+	for _, p := range []string{"/healthz", "/readyz"} {
+		resp, _ = http.Get(admin.URL + p)
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Errorf("%s: %d", p, resp.StatusCode)
+		}
+	}
+}
+
+func TestTrustedProxyKeepsWhatItSaysAboutTheClient(t *testing.T) {
+	for _, trust := range []bool{true, false} {
+		_, app, front := setupWith(t, func(c *config) { c.trustXFF = trust })
+		req, _ := http.NewRequest("GET", front.URL+"/echo", nil)
+		req.Header.Set("User-Agent", browser)
+		req.Header.Set("X-Forwarded-For", "203.0.113.9")
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Header.Set("X-Forwarded-Host", "shop.example")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		h := app.hdr
+		xff, proto, host := h.Get("X-Forwarded-For"), h.Get("X-Forwarded-Proto"), h.Get("X-Forwarded-Host")
+		if trust && (xff != "203.0.113.9, 127.0.0.1" || proto != "https" || host != "shop.example") {
+			t.Errorf("trusted proxy's headers lost: XFF %q, proto %q, host %q", xff, proto, host)
+		}
+		if !trust && (strings.Contains(xff, "203.0.113.9") || proto != "http" || host == "shop.example") {
+			t.Errorf("untrusted client's claims passed on: XFF %q, proto %q, host %q", xff, proto, host)
+		}
+	}
+}
+
+func TestUntouchedAnswersKeepTheirHeaders(t *testing.T) {
+	check := func(t *testing.T, front, method, p string) *http.Response {
+		t.Helper()
+		req, _ := http.NewRequest(method, front+p, nil)
+		req.Header.Set("User-Agent", browser)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return resp
+	}
+	_, _, front := setup(t)
+	if r := check(t, front.URL, "GET", "/data.json"); r.Header.Get("Etag") != `"data-v1"` || r.Header.Get("Cache-Control") != "public, max-age=60" {
+		t.Errorf("JSON answer lost its caching headers: %v", r.Header)
+	}
+	if r := check(t, front.URL, "HEAD", "/data.json"); r.ContentLength != int64(len(`{"items":[1,2,3]}`)) {
+		t.Errorf("HEAD Content-Length %d", r.ContentLength)
+	}
+	if r := check(t, front.URL, "GET", "/"); r.Header.Get("Etag") != "" {
+		t.Error("a baited page kept the ETag of the unbaited one")
+	}
+	_, _, observing := setupWith(t, func(c *config) { c.observe = true })
+	if r := check(t, observing.URL, "GET", "/"); r.Header.Get("Etag") != `"home-v1"` {
+		t.Errorf("observe mode changed the page's headers: %v", r.Header)
+	}
+}
+
+func TestShieldCacheExpiresAndKeepsToItsBudget(t *testing.T) {
+	c := newAnswerCache(10, time.Minute)
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	c.now = func() time.Time { return now }
+	c.put("/a", &cached{body: []byte("123456"), at: now})
+	c.put("/b", &cached{body: []byte("123456"), at: now})
+	if c.get("/a") == nil || c.get("/b") != nil {
+		t.Fatal("budget not kept")
+	}
+	now = now.Add(2 * time.Minute)
+	if c.get("/a") != nil {
+		t.Fatal("stale answer replayed")
+	}
+	c.put("/b", &cached{body: []byte("123456"), at: now})
+	if c.get("/b") == nil || c.bytes != 6 {
+		t.Fatalf("room not reclaimed: %d bytes", c.bytes)
+	}
+}
+
+func TestLogKeepsPeoplesSecretsOut(t *testing.T) {
+	q := "code=4/0AbC&state=xyz&page=2&access_token=eyJ&q="
+	if got := logQuery(q, kindNone, false); got != "code=***&state=***&page=2&access_token=***&q=" {
+		t.Errorf("masked %q", got)
+	}
+	if got := logQuery("token=' OR 1=1--", kindSQLi, false); got != "token=' OR 1=1--" {
+		t.Errorf("payload is evidence, keep it: %q", got)
+	}
+	if got := logQuery(q, kindNone, true); got != q {
+		t.Errorf("flagged client's query should be kept: %q", got)
 	}
 }

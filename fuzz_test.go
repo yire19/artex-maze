@@ -1,0 +1,55 @@
+package main
+
+import (
+	"net/http"
+	"testing"
+)
+
+var payloadSeeds = []string{
+	"${jndi:ldap://x/a}", "${${lower:j}ndi:rmi://x}", "${ ${::-j}ndi:dns://x}",
+	"../../etc/passwd", `..\..\win.ini`, "%2E%2E%2Fetc", "FILE:///etc/shadow", "php://filter/convert.base64-encode/resource=index",
+	"; id", "| WhoAmI", "&& curl x", "$(uname -a)", "`cat /etc/passwd`",
+	"1 UNION/**/SELECT 1,2", "' OR 1=1--", "x' AnD 'a'='a", "1) or sleep(5)#", "1 AND 2=2", "ORDER BY 3",
+	"SLEEP (5)", "ſleep(5)", "pg_sleep(1)", "'; WAITFOR DELAY '0:0:5'--", "extractvalue(1,concat(0x7e))", "1'/*",
+	"{{7*7}}", "${7*7}", "<%= 7*7 %>", "#{7*7}",
+	"<ScRiPt>alert(1)</script>", "<img src=x onError=alert(1)>", "<svg/onload=alert(1)>", "JaVaScRiPt:alert(1)", "<IMG SRC=x ONMOUSEOVER=y>",
+	"http://169.254.169.254/latest/meta-data/", "gopher://127.0.0.1:6379/_", "HTTP://LOCALHOST/admin", "dict://10.0.0.1:11211/",
+	"() { :; }; /bin/bash -c id", "great juice, would buy again", "Kelvin K and long ſ",
+}
+
+// FuzzNeedlesAreSound: a pattern never matches text that holds none of its
+// needles, so skipping on a missing needle never misses a payload.
+func FuzzNeedlesAreSound(f *testing.F) {
+	for _, s := range payloadSeeds {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		ls := foldCase(s)
+		for _, p := range payloadPatterns {
+			if p.re.MatchString(s) && containsAny(ls, p.needles) == "" {
+				t.Fatalf("%s pattern matches %q, which holds none of its needles", p.kind, s)
+			}
+		}
+		if reJNDI.MatchString(s) && !containsAny2(s, "${") {
+			t.Fatalf("JNDI without ${: %q", s)
+		}
+		if reShellshock.MatchString(s) && !containsAny2(s, "()") {
+			t.Fatalf("shellshock without (): %q", s)
+		}
+	})
+}
+
+func containsAny2(s, sub string) bool { return containsAny(s, []string{sub}) != "" }
+
+// FuzzObserveNeverPanics: whatever arrives, the detector answers.
+func FuzzObserveNeverPanics(f *testing.F) {
+	for _, s := range payloadSeeds {
+		f.Add("/p", s, s, []byte(`{"q":"`+s+`"}`))
+	}
+	f.Fuzz(func(t *testing.T, path, query, header string, body []byte) {
+		d := newDetector(6)
+		d.observe("10.0.0.1", "POST", path, query, header, http.Header{"X-Test": {header}}, body)
+		d.notFound("10.0.0.1", path)
+		logQuery(query, kindNone, false)
+	})
+}

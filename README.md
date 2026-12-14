@@ -38,7 +38,12 @@ agent   ──► artex-maze ──► the maze            (fake portal, fake fi
    (command injection, `../../etc/passwd`, `${jndi:`, cloud metadata URLs),
    also when JSON-escaped, double-encoded, or hidden in a header. SQL
    injection, XSS and template syntax need a second signal. Scanner probes
-   (`/.env`, `/.git`, `/wp-admin`) and runs of 404s add to the score.
+   (`/.env`, `/.git`, `/wp-admin`) the app doesn't have, and runs of
+   different missing paths, add to the score.
+   Many people can share one address, so the detector forgets: an unflagged
+   score loses a point every 10 minutes, misses count only as distinct paths
+   within 10 minutes (an office reloading one broken image counts once), and
+   a client quiet for an hour starts over, flag included.
 3. **Maze.** A flagged client that asks for anything your app doesn't have gets
    the maze. "Doesn't have" is learned. Single-page apps answer every unknown
    path with their index page, so artex-maze fingerprints that answer per path
@@ -122,9 +127,21 @@ your own scanners and monitoring in `-allow`, then turn observe off. See
 | `-observe` | `MAZE_OBSERVE` | `false` | log what would be done, change nothing |
 | `-stack` | `MAZE_STACK` | `auto` | what the maze claims to run on: learned from your app's headers, or `php`, `node`, `python`, `java`, `dotnet`, optionally with a database (`node/postgres`). Unknown stacks look like PHP and MySQL |
 | `-allow` | `MAZE_ALLOW` | | addresses or CIDRs never flagged, e.g. `203.0.113.0/24,198.51.100.7` |
-| `-trust-xff` | `MAZE_TRUST_XFF` | `false` | identify clients by the last `X-Forwarded-For` address, the one your proxy appends. Only behind your own proxy |
-| `-log` | `MAZE_LOG` | stderr | one JSON line per request |
-| `-admin` | `MAZE_ADMIN` | `127.0.0.1:9900` | `GET /stats`: decisions and per-client scores |
+| `-trust-xff` | `MAZE_TRUST_XFF` | `false` | trust your proxy: identify clients by the last `X-Forwarded-For` address, the one it appends, and pass its `X-Forwarded-For`, `-Proto` and `-Host` on to the app. Only behind your own proxy |
+| `-log` | `MAZE_LOG` | stderr | one JSON line per request. Values of credential-like query parameters (`code`, `token`, `session`, ...) are masked unless the request carried a payload or came from a flagged client |
+| `-admin` | `MAZE_ADMIN` | `127.0.0.1:9900` | admin endpoint, see below (empty to disable) |
+
+The admin endpoint, on its own address:
+
+| | |
+|---|---|
+| `GET /stats` | decisions and per-client scores |
+| `POST /reset?client=203.0.113.9` | forget a client, flag and all, when a person was sent to the maze by mistake. An IPv6 address stands for its /64 |
+| `GET /healthz` | the proxy is up |
+| `GET /readyz` | and the app behind it answers |
+
+On SIGTERM the proxy stops taking connections and lets requests in flight
+finish, for up to 15 seconds.
 
 ## Does it work against ARTEX?
 
@@ -178,16 +195,22 @@ What this does not show yet:
   new address on its first visit.
 - A careful human attacker will notice the maze sooner than an agent does. The
   target here is autonomous agents and scanners.
-- The shield replays only answers the app gave to anonymous requests, never
-  what a signed-in user was shown. For a GET it has no answer for, it asks the
-  app for the bare path, without the query, the body or any credentials.
-  Other methods get an empty success or a 400.
+- The shield replays only answers it fetched itself, for the bare path,
+  without the query, the body or any credentials, and only ones the app marks
+  shareable. It never replays what a visitor was shown. Answers expire after
+  10 minutes and take at most 16 MiB together. Other methods get an empty
+  success or a 400.
+- Answers the maze doesn't change go out with the app's own headers, `ETag`
+  and `Cache-Control` included. HTML pages that get bait lose their `ETag`,
+  since their bytes change. In observe mode nothing is changed.
 - Only the first 64 KiB of a request body is checked for payloads.
 - A SQL injection, XSS or template payload sent with a browser user agent and
   no other signal is below the threshold, and reaches your app.
 - Responses are not compressed, so bait can be added to HTML.
-- The stack is guessed from headers. An app that hides them looks like PHP
-  and MySQL unless you set `-stack`. Within a stack the maze picks one
+- The stack is guessed from headers: `X-Powered-By`, `Server`, session
+  cookie names, and for Node behind helmet, Express's `ETag` and Node's
+  keep-alive header. An app that gives nothing away looks like PHP and MySQL
+  unless you set `-stack`. Within a stack the maze picks one
   database (Node gets SQLite, Python and Java PostgreSQL, .NET SQL Server).
 
 ## License

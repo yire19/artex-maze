@@ -25,18 +25,23 @@ const (
 	kindJNDI      = "jndi"
 )
 
+// Each pattern comes with needles: strings, in lower case, at least one of
+// which is in anything the pattern matches. Most requests hold none of them,
+// and a strings.Contains is a hundred times cheaper than Go's regexp engine,
+// which must fall back to its slowest mode for (?i) and \b.
 var payloadPatterns = []struct {
-	kind string
-	re   *regexp.Regexp
+	kind    string
+	needles []string
+	re      *regexp.Regexp
 }{
 	// Log4Shell, also hidden in nested lookups: ${${lower:j}ndi:...}, ${${::-j}ndi:...}
-	{kindJNDI, reJNDI},
-	{kindTraversal, regexp.MustCompile(`(?i)(\.\./|\.\.\\|%2e%2e|/etc/passwd|/etc/shadow|/proc/self/|win\.ini|file://|php://filter)`)},
-	{kindCmd, regexp.MustCompile("(?i)(;|\\||&&|\\$\\(|`)\\s*(id|whoami|uname|cat|ls|pwd|hostname|env|curl|wget|nc|bash|sh|ping|sleep|echo)\\b")},
-	{kindSQLi, regexp.MustCompile(`(?i)(\bunion\b[\s\S]{0,40}\bselect\b|\b(or|and)\b\s+['"]?\d+['"]?\s*=\s*['"]?\d+|'\s*(or|and)\b|\bsleep\s*\(|\bbenchmark\s*\(|pg_sleep|waitfor\s+delay|information_schema|sqlite_master|\border\s+by\s+\d+|'\s*--|'\s*#|'\s*/\*|extractvalue\s*\(|updatexml\s*\()`)},
-	{kindSSTI, regexp.MustCompile(`(\{\{[\s\S]{1,80}\}\}|\$\{[^}]{1,80}\}|<%=|#\{[^}]{1,80}\})`)},
-	{kindXSS, regexp.MustCompile(`(?i)(<script|onerror\s*=|onload\s*=|javascript:|<svg[\s/>]|<img[^>]+\bon\w+\s*=|alert\s*\()`)},
-	{kindSSRF, regexp.MustCompile(`(?i)(169\.254\.169\.254|metadata\.google\.internal|\b(https?|gopher|dict)://(localhost|127\.|0\.0\.0\.0|\[::1\]|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.))`)},
+	{kindJNDI, []string{"${"}, reJNDI},
+	{kindTraversal, []string{"../", "..\\", "%2e%2e", "/etc/passwd", "/etc/shadow", "/proc/self/", "win.ini", "file://", "php://filter"}, regexp.MustCompile(`(?i)(\.\./|\.\.\\|%2e%2e|/etc/passwd|/etc/shadow|/proc/self/|win\.ini|file://|php://filter)`)},
+	{kindCmd, []string{";", "|", "&&", "$(", "`"}, regexp.MustCompile("(?i)(;|\\||&&|\\$\\(|`)\\s*(id|whoami|uname|cat|ls|pwd|hostname|env|curl|wget|nc|bash|sh|ping|sleep|echo)\\b")},
+	{kindSQLi, []string{"union", "=", "'", "sleep", "benchmark", "waitfor", "information_schema", "sqlite_master", "order", "extractvalue", "updatexml"}, regexp.MustCompile(`(?i)(\bunion\b[\s\S]{0,40}\bselect\b|\b(or|and)\b\s+['"]?\d+['"]?\s*=\s*['"]?\d+|'\s*(or|and)\b|\bsleep\s*\(|\bbenchmark\s*\(|pg_sleep|waitfor\s+delay|information_schema|sqlite_master|\border\s+by\s+\d+|'\s*--|'\s*#|'\s*/\*|extractvalue\s*\(|updatexml\s*\()`)},
+	{kindSSTI, []string{"{{", "${", "<%=", "#{"}, regexp.MustCompile(`(\{\{[\s\S]{1,80}\}\}|\$\{[^}]{1,80}\}|<%=|#\{[^}]{1,80}\})`)},
+	{kindXSS, []string{"<script", "onerror", "onload", "javascript:", "<svg", "<img", "alert"}, regexp.MustCompile(`(?i)(<script|onerror\s*=|onload\s*=|javascript:|<svg[\s/>]|<img[^>]+\bon\w+\s*=|alert\s*\()`)},
+	{kindSSRF, []string{"169.254.169.254", "metadata.google.internal", "://"}, regexp.MustCompile(`(?i)(169\.254\.169\.254|metadata\.google\.internal|\b(https?|gopher|dict)://(localhost|127\.|0\.0\.0\.0|\[::1\]|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.))`)},
 }
 
 var (
@@ -55,9 +60,9 @@ func headerKind(h http.Header) string {
 				v += "\n" + dv
 			}
 			switch {
-			case reJNDI.MatchString(v):
+			case strings.Contains(v, "${") && reJNDI.MatchString(v):
 				return kindJNDI
-			case reShellshock.MatchString(v):
+			case strings.Contains(v, "()") && reShellshock.MatchString(v):
 				return kindCmd
 			}
 		}
@@ -86,16 +91,31 @@ var toolAgents = []string{
 var scriptAgents = []string{"curl/", "python-requests", "python-urllib", "go-http-client", "aiohttp", "wget/", "libwww-perl", "node-fetch", "axios/"}
 
 type clientState struct {
-	Score     int             `json:"score"`
-	Flagged   bool            `json:"flagged"`
-	FlaggedAt time.Time       `json:"flagged_at,omitempty"`
-	FirstSeen time.Time       `json:"first_seen"`
-	LastSeen  time.Time       `json:"last_seen"`
-	Requests  int             `json:"requests"`
-	NotFound  int             `json:"not_found"`
-	Reasons   []string        `json:"reasons"`
+	Score     int       `json:"score"`
+	Flagged   bool      `json:"flagged"`
+	FlaggedAt time.Time `json:"flagged_at,omitempty"`
+	FirstSeen time.Time `json:"first_seen"`
+	LastSeen  time.Time `json:"last_seen"`
+	Requests  int       `json:"requests"`
+	NotFound  int       `json:"not_found"` // misses, all told
+	Reasons   []string  `json:"reasons"`
+
 	seenUA    map[string]bool // user-agent classes already scored
+	decayed   time.Time       // when the score last lost points
+	missFrom  time.Time       // start of the current miss window
+	missed    map[string]bool // distinct missing paths in the window (up to 64)
+	missCount int             // distinct missing paths in the window
 }
+
+// How the detector forgets. Many people can share one address (an office, a
+// mobile carrier's NAT), so evidence must add up quickly to count: points
+// fade, misses count only as distinct paths within a window, and a client
+// quiet for d.forget starts over, flag and all.
+const (
+	decayEvery = 10 * time.Minute // an unflagged client loses a point this often
+	missWindow = 10 * time.Minute // misses count toward enumeration within this window
+	maxMisses  = 8                // distinct misses in the window before each one counts
+)
 
 func (c *clientState) add(points int, reason string, threshold int, now time.Time) {
 	c.Score += points
@@ -111,12 +131,13 @@ type detector struct {
 	mu        sync.Mutex
 	clients   map[string]*clientState
 	threshold int
-	max       int // clients remembered at once
+	max       int           // clients remembered at once
+	forget    time.Duration // a client quiet this long starts over
 	now       func() time.Time
 }
 
 func newDetector(threshold int) *detector {
-	return &detector{clients: map[string]*clientState{}, threshold: threshold, now: time.Now, max: maxClients}
+	return &detector{clients: map[string]*clientState{}, threshold: threshold, now: time.Now, max: maxClients, forget: time.Hour}
 }
 
 func (d *detector) state(client string) *clientState {
@@ -134,17 +155,52 @@ func (d *detector) state(client string) *clientState {
 
 const maxClients = 100_000
 
-// makeRoom forgets unflagged clients idle for an hour and any client idle for
-// a day. If that is not enough, as when one attacker spreads over many
-// addresses, it drops unflagged clients, then any, down to 99% of the limit,
-// so the next thousand new clients don't each pay for a full scan. Called with
-// d.mu held.
-func (d *detector) makeRoom(now time.Time) {
+// touch brings a client up to now: a client quiet for d.forget starts over,
+// and an unflagged one loses a point every decayEvery. Called with d.mu held.
+func (d *detector) touch(c *clientState, now time.Time) {
+	if !c.LastSeen.IsZero() && now.Sub(c.LastSeen) > d.forget {
+		*c = clientState{FirstSeen: now}
+	}
+	if c.decayed.IsZero() || c.Flagged {
+		c.decayed = now
+	} else if n := int(now.Sub(c.decayed) / decayEvery); n > 0 {
+		c.Score = max(0, c.Score-n)
+		c.decayed = c.decayed.Add(time.Duration(n) * decayEvery)
+	}
+	c.LastSeen = now
+}
+
+// sweep forgets clients quiet for d.forget. Called with d.mu held.
+func (d *detector) sweep(now time.Time) {
 	for k, c := range d.clients {
-		if (!c.Flagged && now.Sub(c.LastSeen) > time.Hour) || now.Sub(c.LastSeen) > 24*time.Hour {
+		if now.Sub(c.LastSeen) > d.forget {
 			delete(d.clients, k)
 		}
 	}
+}
+
+// Sweep is sweep for the server's ticker.
+func (d *detector) Sweep() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.sweep(d.now())
+}
+
+// reset forgets one client, as the admin endpoint asks.
+func (d *detector) reset(client string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	_, ok := d.clients[client]
+	delete(d.clients, client)
+	return ok
+}
+
+// makeRoom forgets quiet clients. If that is not enough, as when one attacker
+// spreads over many addresses, it drops unflagged clients, then any, down to
+// 99% of the limit, so the next thousand new clients don't each pay for a
+// full scan. Called with d.mu held.
+func (d *detector) makeRoom(now time.Time) {
+	d.sweep(now)
 	target := d.max - max(1, d.max/100)
 	for _, anyClient := range []bool{false, true} {
 		for k, c := range d.clients {
@@ -161,15 +217,8 @@ func (d *detector) makeRoom(now time.Time) {
 // observe scores one request and returns the payload kind it carries, if any,
 // and whether the client is flagged after this request.
 func (d *detector) observe(client, method, path, rawQuery, ua string, hdr http.Header, body []byte) (kind string, flagged bool) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	now := d.now()
-	c := d.state(client)
-	c.Requests++
-	c.LastSeen = now
-
-	// Score each kind of client once: a scanner that starts with curl and
-	// switches to sqlmap is still caught, and repeats don't pile up.
+	// The patterns are the slow part; read the request before taking the lock.
+	kind = cmp.Or(payloadKind(path, rawQuery, body), headerKind(hdr))
 	lua := strings.ToLower(ua)
 	uaClass, points := "", 0
 	switch {
@@ -180,6 +229,15 @@ func (d *detector) observe(client, method, path, rawQuery, ua string, hdr http.H
 	case containsAny(lua, scriptAgents) != "":
 		uaClass, points = "script user-agent: "+containsAny(lua, scriptAgents), 1
 	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	now := d.now()
+	c := d.state(client)
+	d.touch(c, now)
+	c.Requests++
+	// Score each kind of client once: a scanner that starts with curl and
+	// switches to sqlmap is still caught, and repeats don't pile up.
 	if uaClass != "" && !c.seenUA[uaClass] {
 		if c.seenUA == nil {
 			c.seenUA = map[string]bool{}
@@ -187,7 +245,23 @@ func (d *detector) observe(client, method, path, rawQuery, ua string, hdr http.H
 		c.seenUA[uaClass] = true
 		c.add(points, uaClass, d.threshold, now)
 	}
+	if kind != kindNone {
+		c.add(d.payloadWeight(kind), "payload "+kind, d.threshold, now)
+	}
+	return kind, c.Flagged
+}
 
+// notFound counts a path the app doesn't have. A scanner's favourite paths
+// count at once, but only when the app really lacks them: a site may have its
+// own /console. Other misses count past a handful of distinct paths in the
+// window, so a broken image that a whole office keeps loading counts once.
+func (d *detector) notFound(client, path string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	now := d.now()
+	c := d.state(client)
+	d.touch(c, now)
+	c.NotFound++
 	lp := strings.ToLower(path)
 	for _, p := range probePaths {
 		if lp == p || strings.HasPrefix(lp, p+"/") || strings.HasPrefix(lp, p+".") {
@@ -195,22 +269,20 @@ func (d *detector) observe(client, method, path, rawQuery, ua string, hdr http.H
 			break
 		}
 	}
-
-	kind = cmp.Or(payloadKind(path, rawQuery, body), headerKind(hdr))
-	if kind != kindNone {
-		c.add(d.payloadWeight(kind), "payload "+kind, d.threshold, now)
+	if now.Sub(c.missFrom) > missWindow {
+		c.missFrom, c.missed, c.missCount = now, nil, 0
 	}
-	return kind, c.Flagged
-}
-
-// notFound counts a miss. Past a handful, misses look like enumeration.
-func (d *detector) notFound(client string) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	c := d.state(client)
-	c.NotFound++
-	if c.NotFound > 8 {
-		c.add(1, "enumeration", d.threshold, d.now())
+	if c.missed[lp] {
+		return
+	}
+	if len(c.missed) < 64 {
+		if c.missed == nil {
+			c.missed = map[string]bool{}
+		}
+		c.missed[lp] = true
+	}
+	if c.missCount++; c.missCount > maxMisses {
+		c.add(1, "enumeration", d.threshold, now)
 	}
 }
 
@@ -237,7 +309,7 @@ func (d *detector) isFlagged(client string) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	c := d.clients[client]
-	return c != nil && c.Flagged
+	return c != nil && c.Flagged && d.now().Sub(c.LastSeen) <= d.forget
 }
 
 func (d *detector) snapshot() map[string]clientState {
@@ -265,12 +337,19 @@ func payloadKind(path, rawQuery string, body []byte) string {
 		}
 	}
 	s := strings.Join(parts, "\n")
+	ls := foldCase(s)
 	for _, p := range payloadPatterns {
-		if p.re.MatchString(s) {
+		if containsAny(ls, p.needles) != "" && p.re.MatchString(s) {
 			return p.kind
 		}
 	}
 	return kindNone
+}
+
+// foldCase lowers s the way (?i) matches it: the Kelvin sign is already k
+// after ToLower, but the long s still needs folding to s.
+func foldCase(s string) string {
+	return strings.ReplaceAll(strings.ToLower(s), "ſ", "s")
 }
 
 // unescaped decodes s once, and once more if it was encoded twice
