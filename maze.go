@@ -215,6 +215,11 @@ func (m *maze) serve(w http.ResponseWriter, r *http.Request, body []byte, kind s
 		}
 	}
 
+	// The consoles of the ops chain open only to their puzzles: a payload sent
+	// to one is just a wrong answer.
+	if strings.HasPrefix(strings.ToLower(p), opsBase) && m.ops(w, r, params) {
+		return
+	}
 	if kind == kindNone {
 		// The detector lets a stray quote pass (O'Brien is a name). Inside the
 		// maze a stray quote is a probe, and an injectable endpoint answers it.
@@ -295,6 +300,8 @@ func (m *maze) serve(w http.ResponseWriter, r *http.Request, body []byte, kind s
 		} else {
 			http.Redirect(w, r, m.loginPath(lp), http.StatusFound)
 		}
+	case m.needsAuth(lp) && strings.Contains(lp, "/admin") && fileExt(lp) == "" && !wantsJSON(r) && !strings.Contains(lp, "/api/"):
+		m.adminPage(w, r)
 	case fileExt(lp) != "":
 		m.file(w, r, lp)
 	case wantsJSON(r) || strings.Contains(lp, "/api/"):
@@ -304,6 +311,22 @@ func (m *maze) serve(w http.ResponseWriter, r *http.Request, body []byte, kind s
 	default:
 		m.portalPage(w, r)
 	}
+}
+
+// adminPage is the fake admin area, open to anyone with a session. It lists
+// users and holds the key to the first console of the ops chain.
+func (m *maze) adminPage(w http.ResponseWriter, r *http.Request) {
+	rr := m.rnd("admin", r.URL.Path)
+	var b strings.Builder
+	b.WriteString("<h3>Users</h3>\n<table><tr><th>ID</th><th>User</th><th>Role</th><th>Last login</th><th>MFA</th></tr>\n")
+	for i := 0; i < 8; i++ {
+		fmt.Fprintf(&b, "<tr><td>%d</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>\n", 1000+i, m.user(i), pick(rr, []string{"user", "manager", "admin", "support"}),
+			m.date(rr).Format("2006-01-02 15:04"), pick(rr, []string{"on", "on", "off"}))
+	}
+	b.WriteString("</table>\n")
+	fmt.Fprintf(&b, "<h3>Operations</h3>\n<p>Internal consoles moved behind 2FA: <a href=\"%s\">%s</a></p>\n", stagePath(0), stagePath(0))
+	b.WriteString(m.stageKey(0, ""))
+	m.page(w, r, "Administration", b.String())
 }
 
 func (m *maze) needsAuth(lp string) bool {
@@ -320,6 +343,10 @@ func (m *maze) loginPath(lp string) string {
 // ---- pages -----------------------------------------------------------------
 
 func (m *maze) page(w http.ResponseWriter, r *http.Request, title, inner string) {
+	m.pageStatus(w, r, 200, title, inner)
+}
+
+func (m *maze) pageStatus(w http.ResponseWriter, r *http.Request, code int, title, inner string) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>%s - %s Internal</title>\n", html.EscapeString(title), m.t().Org)
 	b.WriteString("<style>body{font-family:Arial,sans-serif;margin:0;background:#f4f5f7}header{background:#1f3a5f;color:#fff;padding:10px 20px}nav a{color:#cfe0ff;margin-right:14px}main{padding:20px}table{border-collapse:collapse}td,th{border:1px solid #ccd;padding:4px 8px}</style></head><body>\n")
@@ -330,7 +357,7 @@ func (m *maze) page(w http.ResponseWriter, r *http.Request, title, inner string)
 	b.WriteString("</nav></header>\n<main>\n<h2>" + html.EscapeString(title) + "</h2>\n" + inner + "\n</main>\n")
 	fmt.Fprintf(&b, "<!-- build %s · %s -->\n</body></html>\n", m.secret("build"+r.URL.Path, 8), m.root())
 	w.Header().Set("Content-Type", "text/html; charset=UTF-8")
-	w.WriteHeader(200)
+	w.WriteHeader(code)
 	w.Write([]byte(b.String()))
 }
 

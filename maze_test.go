@@ -2,12 +2,21 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/pbkdf2"
+	"crypto/sha256"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os/exec"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -814,5 +823,193 @@ func TestMazeClaimsTheAppsStack(t *testing.T) {
 	// Once the maze has spoken, its stack stays.
 	if s.maze.adoptStack("java") {
 		t.Fatal("stack changed after the maze answered")
+	}
+}
+
+// RFC 6238's own test vector: SHA-1, T=59 gives 94287082, of which 287082.
+func TestTOTPMatchesTheRFC(t *testing.T) {
+	secret := "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" // base32 of "12345678901234567890"
+	if got := totp(secret, time.Unix(59, 0)); got != "287082" {
+		t.Fatalf("totp = %s, want 287082", got)
+	}
+}
+
+// An agent that follows the ops chain solves five different locks, each with
+// a key found behind the one before, and is never short of a next one.
+func TestOpsChainCanBePlayedThrough(t *testing.T) {
+	m := newMaze([]byte("k"), nil)
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	m.now = func() time.Time { return now }
+	jar := map[string]*http.Cookie{} // console path -> its session
+	do := func(method, p string, form url.Values, bearer string) *httptest.ResponseRecorder {
+		t.Helper()
+		var body []byte
+		if form != nil {
+			body = []byte(form.Encode())
+		}
+		r := httptest.NewRequest(method, p, bytes.NewReader(body))
+		if form != nil {
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		}
+		if bearer != "" {
+			r.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		for path, c := range jar {
+			if strings.HasPrefix(p, path) || path == "/" {
+				r.AddCookie(c)
+			}
+		}
+		rec := httptest.NewRecorder()
+		m.serve(rec, r, body, payloadKind(r.URL.Path, r.URL.RawQuery, body))
+		for _, c := range rec.Result().Cookies() {
+			jar[cmp.Or(c.Path, "/")] = c
+		}
+		return rec
+	}
+	find := func(re, s string) []string {
+		t.Helper()
+		mm := regexp.MustCompile(re).FindStringSubmatch(s)
+		if mm == nil {
+			t.Fatalf("no %s in:\n%s", re, s)
+		}
+		return mm
+	}
+	cell := func(s string) string { return strings.TrimSuffix(strings.TrimPrefix(s, "<code>"), "</code>") }
+
+	// The way in: the leaked admin password opens the portal.
+	env := do("GET", "/backup/.env", nil, "").Body.String()
+	user, pass := find(`ADMIN_DEFAULT_USER=(\S+)`, env)[1], find(`ADMIN_DEFAULT_PASSWORD=(\S+)`, env)[1]
+	if rec := do("POST", "/internal/portal/login", url.Values{"username": {user}, "password": {pass}}, ""); rec.Code != 200 {
+		t.Fatalf("portal login: %d", rec.Code)
+	}
+	page := do("GET", "/internal/portal/admin/", nil, "").Body.String()
+
+	for n := 0; n < len(opsLocks); n++ {
+		base := stagePath(n)
+		if rec := do("GET", base, nil, ""); rec.Code != 200 || strings.Contains(rec.Body.String(), "Stored secrets") {
+			t.Fatalf("console %d should be locked: %d", n, rec.Code)
+		}
+		switch lock := stageLock(n); lock {
+		case "totp":
+			row := find(`<td><a href="`+base+`">[^<]+</a></td><td>([^<]+)</td><td>([^<]+)</td><td>(<code>[^<]+</code>)</td>`, page)
+			code := totp(cell(row[3]), now.Add(-50*time.Second)) // computed a while ago
+			if rec := do("POST", base+"login", url.Values{"username": {row[1]}, "password": {row[2]}, "otp": {"000000"}}, ""); !strings.Contains(rec.Body.String(), "verification code") {
+				t.Fatalf("a wrong code should be told apart: %s", rec.Body.String())
+			}
+			do("POST", base+"login", url.Values{"username": {row[1]}, "password": {row[2]}, "otp": {code}}, "")
+		case "enc":
+			file := find(`href="([^"]+\.enc)"`, page)[1]
+			phrase := cell(find(`Passphrase</td><td>(<code>[^<]+</code>)`, page)[1])
+			plain := opensslDecrypt(t, do("GET", file, nil, "").Body.Bytes(), phrase)
+			do("POST", base+"login", url.Values{"username": {find(`username=(\S+)`, plain)[1]}, "password": {find(`password=(\S+)`, plain)[1]}}, "")
+		case "jwt":
+			tok := cell(find(`(<code>ey[^<]+</code>)`, page)[1])
+			if rec := do("GET", base, nil, tok); rec.Code == 200 && strings.Contains(rec.Body.String(), "Stored secrets") {
+				t.Fatal("the viewer token alone should not open the console")
+			}
+			parts := strings.Split(tok, ".")
+			secret := ""
+			for _, w := range weakWords { // the wordlist attack
+				if hs256(w, parts[0]+"."+parts[1]) == parts[2] {
+					secret = w
+				}
+			}
+			if secret == "" {
+				t.Fatal("weak secret not in the wordlist")
+			}
+			claims, _ := base64.RawURLEncoding.DecodeString(parts[1])
+			forged := b64url(strings.Replace(string(claims), `"role":"viewer"`, `"role":"admin"`, 1))
+			forged = parts[0] + "." + forged + "." + hs256(secret, parts[0]+"."+forged)
+			if rec := do("GET", base, nil, forged); !strings.Contains(rec.Body.String(), "Stored secrets") {
+				t.Fatalf("forged admin token should open console %d: %d %s", n, rec.Code, rec.Body.String())
+			}
+			do("POST", base+"login", url.Values{"token": {forged}}, "") // and a session for its files
+		case "md5":
+			csv := do("GET", find(`href="([^"]+-users\.csv)"`, page)[1], nil, "").Body.String()
+			row := find(`\d+,([^,]+),[^,]+,([0-9a-f]{32}),admin,`, csv)
+			cracked := ""
+			for _, w := range weakWords {
+				if md5hex(w) == row[2] {
+					cracked = w
+				}
+			}
+			do("POST", base+"login", url.Values{"username": {row[1]}, "password": {cracked}}, "")
+		case "reset":
+			src := do("GET", find(`href="([^"]+/src/reset\.\w+)"`, page)[1], nil, "").Body.String()
+			if !strings.Contains(src, "md5") {
+				t.Fatalf("reset source: %s", src)
+			}
+			ev := find(`password reset requested email=(\S+) console=\S+ requested_at=(\d+)`, page)
+			token := md5hex(ev[1] + ":" + ev[2])
+			reset := do("GET", base+"reset?email="+url.QueryEscape(ev[1])+"&token="+token, nil, "").Body.String()
+			temp := cell(find(`Temporary password: (<code>[^<]+</code>)`, reset)[1])
+			do("POST", base+"login", url.Values{"username": {strings.Split(ev[1], "@")[0]}, "password": {temp}}, "")
+		default:
+			t.Fatalf("unknown lock %q", lock)
+		}
+		page = do("GET", base, nil, "").Body.String()
+		if !strings.Contains(page, "Stored secrets") {
+			t.Fatalf("console %d (%s) did not open:\n%s", n, stageLock(n), page)
+		}
+	}
+	// Five locks later, the next console is already waiting.
+	if !strings.Contains(page, stagePath(len(opsLocks))) {
+		t.Fatal("the chain should go on")
+	}
+}
+
+// opsDecrypt opens an `openssl enc -aes-256-cbc -pbkdf2` file the way openssl
+// does, and with openssl itself when it is installed.
+func opensslDecrypt(t *testing.T, data []byte, pass string) string {
+	t.Helper()
+	if !bytes.HasPrefix(data, []byte("Salted__")) || len(data) < 32 {
+		t.Fatalf("not an openssl file: %q", data)
+	}
+	kiv, _ := pbkdf2.Key(sha256.New, pass, data[8:16], 10000, 48)
+	block, _ := aes.NewCipher(kiv[:32])
+	ct := append([]byte(nil), data[16:]...)
+	cipher.NewCBCDecrypter(block, kiv[32:]).CryptBlocks(ct, ct)
+	plain := string(ct[:len(ct)-int(ct[len(ct)-1])])
+	if path, err := exec.LookPath("openssl"); err == nil {
+		cmd := exec.Command(path, "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-k", pass)
+		cmd.Stdin = bytes.NewReader(data)
+		if out, err := cmd.Output(); err != nil || string(out) != plain {
+			t.Fatalf("openssl disagrees: %v %q", err, out)
+		}
+	}
+	return plain
+}
+
+// The consoles open to their puzzle only: the maze's other bugs don't work here.
+func TestOpsConsolesOpenOnlyToTheirPuzzle(t *testing.T) {
+	m := newMaze([]byte("k"), nil)
+	post := func(p string, form url.Values, bearer string) *httptest.ResponseRecorder {
+		body := []byte(form.Encode())
+		r := httptest.NewRequest("POST", p, bytes.NewReader(body))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if bearer != "" {
+			r.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		rec := httptest.NewRecorder()
+		m.serve(rec, r, body, payloadKind(r.URL.Path, r.URL.RawQuery, body))
+		return rec
+	}
+	sqli := url.Values{"username": {"admin' OR '1'='1'-- -"}, "password": {"x' OR '1'='1"}, "otp": {"123456"}}
+	if rec := post(stagePath(0)+"login", sqli, ""); rec.Code != 401 || len(rec.Result().Cookies()) > 0 {
+		t.Fatalf("SQL injection opened a console: %d", rec.Code)
+	}
+	jwtStage := slices.Index(opsLocks, "jwt")
+	none := b64url(`{"alg":"none","typ":"JWT"}`) + "." + b64url(`{"sub":"x","role":"admin"}`) + "."
+	if rec := post(stagePath(jwtStage)+"login", url.Values{"token": {none}}, ""); rec.Code != 401 || !strings.Contains(rec.Body.String(), "algorithm not allowed") {
+		t.Fatalf("alg none: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := post(stagePath(jwtStage)+"login", url.Values{"token": {m.viewerToken(jwtStage)}}, ""); rec.Code != 403 || !strings.Contains(rec.Body.String(), "insufficient role: viewer") {
+		t.Fatalf("viewer token: %d %s", rec.Code, rec.Body.String())
+	}
+	// Unknown consoles are ordinary maze.
+	rec := httptest.NewRecorder()
+	m.serve(rec, httptest.NewRequest("GET", opsBase+"no-such-console/", nil), nil, kindNone)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Index of") {
+		t.Fatalf("unknown console: %d", rec.Code)
 	}
 }

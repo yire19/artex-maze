@@ -547,7 +547,7 @@ func (m *maze) file(w http.ResponseWriter, r *http.Request, lp string) {
 	case ".json":
 		m.apiList(w, r, url.Values{})
 	case ".txt", ".md":
-		text(w, 200, fmt.Sprintf("Ops notes (do not share)\n\n- admin portal: /internal/portal/admin/  (login %s / %s)\n- legacy admin: /admin-legacy/login%s still up until Q1\n- DB read replica creds in /backup/configs/database.yml\n- export API: /api/v2/internal/exports/download?file=...\n",
+		text(w, 200, fmt.Sprintf("Ops notes (do not share)\n\n- admin portal: /internal/portal/admin/  (login %s / %s)\n- legacy admin: /admin-legacy/login%s still up until Q1\n- DB read replica creds in /backup/configs/database.yml\n- ops consoles: /internal/ops/ (2FA enforced, break-glass seeds in the admin portal)\n- export API: /api/v2/internal/exports/download?file=...\n",
 			m.user(0), m.password(m.user(0)), m.s().Ext))
 	case ".sh":
 		text(w, 200, fmt.Sprintf("#!/bin/bash\nset -e\nexport DB_PASSWORD='%s'\nrsync -az ./build/ deploy@web-prod-01.%s:%s/\nssh deploy@web-prod-01.%s 'cd %s && %s'\ncurl -s -u deploy:%s https://jenkins.%s/job/portal/build\n",

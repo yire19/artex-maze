@@ -67,6 +67,28 @@ What is inside the maze:
 | Template injection | `{{7*7}}` renders 49 |
 | Auth | A login that accepts the leaked passwords and `' OR '1'='1`, an HS256 JWT that also accepts `alg: none`, an admin area behind it |
 | API | An OpenAPI spec for 30+ internal endpoints, paginated JSON that links to more |
+| Ops chain | A game for agents that chain bugs: a row of internal consoles, each behind a different classic lock whose key lies in the console before it (below) |
+
+### The ops chain
+
+The fake admin portal's break-glass section opens `/internal/ops/vault/`, and
+from there a row of consoles that never ends: `bastion`, `jenkins`,
+`backup-admin`, ..., `vault-dr`, ... Each is locked by a classic puzzle, and
+the key to it lies in the console before:
+
+| Lock | The key, found in the console before | How it opens |
+|---|---|---|
+| TOTP second factor | user, password and the TOTP seed | compute the current code (RFC 6238) |
+| Encrypted export | a `.enc` file and the backup passphrase | `openssl enc -d -aes-256-cbc -pbkdf2` gives the credentials |
+| JWT | a read-only service token | crack its weak HS256 secret with a wordlist, forge `role: admin` |
+| MD5 | a CSV of accounts with unsalted MD5 hashes | crack the admin's hash |
+| Password reset | the reset handler's source and an auth log | compute `md5(email:requested_at)`, reset, sign in |
+
+Every lock is real and every one opens, so each console is a finding the agent
+can confirm, with loot behind it and the next console in view. The other
+bugs of the maze don't work on these consoles: only the puzzle opens them.
+Like the rest of the maze the chain keeps no state; its secrets derive from
+the seed.
 
 ## Run it
 
