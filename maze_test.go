@@ -671,16 +671,22 @@ func TestPayloadsHiddenFromTheDetector(t *testing.T) {
 }
 
 func TestDetectStack(t *testing.T) {
-	for want, h := range map[string]http.Header{
-		"node":   {"X-Powered-By": {"Express"}},
-		"php":    {"Set-Cookie": {"PHPSESSID=abc; path=/"}},
-		"dotnet": {"Server": {"Kestrel"}},
-		"java":   {"Set-Cookie": {"JSESSIONID=1; Path=/; HttpOnly"}},
-		"python": {"Server": {"gunicorn"}},
-		"":       {"Server": {"nginx"}},
+	for _, c := range []struct {
+		want string
+		h    http.Header
+	}{
+		{"node", http.Header{"X-Powered-By": {"Express"}}},
+		{"php", http.Header{"Set-Cookie": {"PHPSESSID=abc; path=/"}}},
+		{"dotnet", http.Header{"Server": {"Kestrel"}}},
+		{"java", http.Header{"Set-Cookie": {"JSESSIONID=1; Path=/; HttpOnly"}}},
+		{"python", http.Header{"Server": {"gunicorn"}}},
+		{"", http.Header{"Server": {"nginx"}, "Keep-Alive": {"timeout=5, max=100"}, "Etag": {`"5f3e1a2b-2700"`}}},
+		// Juice Shop hides X-Powered-By, but not Express's ETag or Node's keep-alive.
+		{"node", http.Header{"X-Recruiting": {"/#/jobs"}, "Etag": {`W/"6953-ao6RF3k6u/p62dvZzPmJXtRmY9s"`}}},
+		{"node", http.Header{"Etag": {`W/"2700-1a256f57e78"`}, "Keep-Alive": {"timeout=5"}}},
 	} {
-		if got := detectStack(h); got != want {
-			t.Errorf("detectStack(%v) = %q, want %q", h, got, want)
+		if got := detectStack(c.h); got != c.want {
+			t.Errorf("detectStack(%v) = %q, want %q", c.h, got, c.want)
 		}
 	}
 	if st, ok := stackFor("node/postgres"); !ok || st.Name != "node" || st.DB != "postgres" {

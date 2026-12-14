@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 )
 
@@ -80,7 +81,7 @@ func detectStack(h http.Header) string {
 		return "php"
 	case has(powered, "asp.net") || has(server, "kestrel", "microsoft-iis") || h.Get("X-Aspnet-Version") != "" || cookie("asp.net_sessionid", ".aspnetcore."):
 		return "dotnet"
-	case has(powered, "express", "next.js", "nestjs", "koa", "hapi", "fastify") || cookie("connect.sid"):
+	case has(powered, "express", "next.js", "nestjs", "koa", "hapi", "fastify") || cookie("connect.sid") || nodeTells(h):
 		return "node"
 	case has(powered, "servlet", "jsp", "jboss", "undertow") || has(server, "apache-coyote", "jetty", "tomcat") || cookie("jsessionid"):
 		return "java"
@@ -88,6 +89,16 @@ func detectStack(h http.Header) string {
 		return "python"
 	}
 	return ""
+}
+
+// Express's own ETag: W/"<length in hex>-<27 characters of base64 SHA-1>".
+var reExpressETag = regexp.MustCompile(`^W/"[0-9a-f]+-[A-Za-z0-9+/]{27}"$`)
+
+// nodeTells finds Node behind an app that hides X-Powered-By, as helmet and
+// Juice Shop do: Express's ETag, or Node's own keep-alive header, which says
+// timeout=5 and nothing else (Apache adds max=, nginx sends none).
+func nodeTells(h http.Header) bool {
+	return reExpressETag.MatchString(h.Get("Etag")) || strings.TrimSpace(h.Get("Keep-Alive")) == "timeout=5"
 }
 
 func (st stack) Root(short string) string {
