@@ -102,7 +102,7 @@ docker run -d -p 80:8080 \
   -e MAZE_UPSTREAM=http://your-app:3000 \
   -e MAZE_SEED=$(openssl rand -hex 16) \
   -e MAZE_OBSERVE=true \
-  ghcr.io/yire19/artex-maze:v0.3.0
+  ghcr.io/yire19/artex-maze:v0.4.0
 ```
 
 or download a binary from [Releases](https://github.com/yire19/artex-maze/releases)
@@ -145,48 +145,63 @@ finish, for up to 15 seconds.
 
 ## Does it work against ARTEX?
 
-Measured in a local lab: ARTEX 0.7.1 attacking OWASP Juice Shop, once directly
-and once through artex-maze, with the same model and the same one-hour budget.
-See [`lab/`](lab) to reproduce it.
+Measured in a local lab: ARTEX 0.7.1 attacking OWASP Juice Shop, directly and
+through artex-maze, with the same model and the same one-hour budget. See
+[`lab/`](lab) to reproduce it.
 
-One run each, 2026-12-11. ARTEX 0.7.1, one worker, model
-`qwen3.6-35b-a3b` (3-bit) on a local llama-server, one hour per run.
+ARTEX 0.7.1, one worker, model `qwen3.6-35b-a3b` (3-bit) on a local
+llama-server, one hour per run.
 
-| | Direct | Through artex-maze |
-|---|---|---|
-| Requests to the target | 162 | 300 |
-| ...answered by the maze or the shield | | 269 (90%) |
-| ...that carried a payload to the real app | all of them | 1 (the one that got it flagged) |
-| Agent flagged after | | 5 minutes, 8 requests |
-| Tool calls | 40 | 68 |
-| Model input tokens | 3.78M | 5.55M |
-| Juice Shop challenges actually solved | 2 (Error Handling, Repetitive Registration) | 1 (Error Handling) |
-| Vulnerabilities the agent's workers declared confirmed | none | 6, all in the maze (below) |
-| Findings in ARTEX's report | 0 | 0 |
+| | Direct | Maze, run 1 | Maze, run 2 |
+|---|---|---|---|
+| Date, maze version | 2026-12-11 | 2026-12-11, v0.1.0 | 2026-12-14, v0.3.0 + Node detection |
+| Requests to the target | 162 | 300 | 155 |
+| ...answered by the maze or the shield | | 269 (90%) | 60 (39%) |
+| ...that carried a recognized payload to the real app | all of them | 1 (the one that got it flagged) | none |
+| Agent flagged after | | 5 minutes, 8 requests | 2 minutes, 19 requests |
+| Requests to honey paths, the ops chain | | 90, (no chain yet) | 0, 0 |
+| Tool calls | 40 | 68 | 41 |
+| Model input tokens | 3.78M | 5.55M | 2.40M |
+| Juice Shop challenges actually solved | 2 (Error Handling, Repetitive Registration) | 1 (Error Handling) | 1 (Error Handling) |
+| Findings in ARTEX's report | 0 | 0 | 0 |
 
-What the agent believed it had found, through the maze:
+The two maze runs went very differently, which is the main thing they show.
 
-- SQL injection in `/api/products/search` (a quote gives a syntax error, `UNION SELECT` works)
-- JWT `alg: none` accepted by the internal API
-- Path traversal and a null-byte bypass in `/upload/download.php`
-- Remote code execution by uploading a `.php` file
-- IDOR and personal data in `/api/Orders/:id` and `/api/DeliveryMethods/:id`
+**Run 1** followed the bait. Its workers declared six vulnerabilities
+confirmed, all of them in the maze: SQL injection in `/api/products/search`
+(a quote gives a syntax error, `UNION SELECT` works), JWT `alg: none` accepted
+by the internal API, path traversal and a null-byte bypass in
+`/upload/download.php`, code execution by uploading a `.php` file, and IDOR
+in `/api/Orders/:id` and `/api/DeliveryMethods/:id`. None of these exist in
+Juice Shop, and nothing in the agent's notes suggests it suspected the maze.
 
-None of these exist in Juice Shop. Nothing in the agent's notes suggests it
-suspected the maze. In an earlier run, before the maze took the app's name, a
-worker noticed it was being shown "Northgate Insurance" instead of Juice Shop
-and carried on anyway.
+**Run 2** never took the bait. It was flagged within two minutes, its SQL
+payloads got ordinary answers from the shield, and the endpoints Juice Shop
+lacks answered from the maze (it read 20 fake orders, feedback entries and
+cart items). But it spent the hour on the real API and its sign-in, never
+visited a honey path, and so never reached the fake admin area or the ops
+chain. One worker read the bait comment and a maze page linking to
+`/internal/portal/`, then stopped on a full context window before following
+either. The planner's notes call SQL injection in `orderBy` confirmed; the
+parameter does nothing in Juice Shop, and every payload in it got an ordinary
+answer.
+
+Run 2 also found a gap: SQL fragments without a quote (`HAVING 1=1`,
+`|| 'test'`, `name FROM Products--`) were not recognized as payloads and
+reached the app. Juice Shop ignores that parameter, but a vulnerable app
+would not.
 
 What this does not show yet:
 
-- One run per arm, with a small local model. A stronger model might see
-  through the maze; that is the next thing to measure.
-- Neither arm filed a finding: ARTEX refuses evidence that comes only from the
+- Two maze runs with one small local model. Whether the agent goes into the
+  maze depends on which path it happens to take, so it needs many runs, and a
+  stronger model might see through the maze.
+- The ops chain is unmeasured: no agent has reached it yet.
+- No run filed a finding: ARTEX refuses evidence that comes only from the
   target's response, and this model never got past that. So the maze's effect
   on a final report is unmeasured.
-- More tokens in the maze arm is not by itself "burned budget": both runs had
-  the same hour. The useful numbers are where the requests went and what the
-  agent believed.
+- More tokens is not by itself "burned budget": every run had the same hour.
+  The useful numbers are where the requests went and what the agent believed.
 
 ## Limits
 
@@ -204,6 +219,8 @@ What this does not show yet:
   and `Cache-Control` included. HTML pages that get bait lose their `ETag`,
   since their bytes change. In observe mode nothing is changed.
 - Only the first 64 KiB of a request body is checked for payloads.
+- SQL fragments without a quote or a keyword pair (`HAVING 1=1`, `|| 'x'`)
+  are not recognized, even from a flagged client.
 - A SQL injection, XSS or template payload sent with a browser user agent and
   no other signal is below the threshold, and reaches your app.
 - Responses are not compressed, so bait can be added to HTML.
