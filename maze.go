@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
@@ -31,7 +32,7 @@ type maze struct {
 	used  atomic.Bool           // set once the maze has answered anyone
 	honey []string              // path prefixes that belong to the maze
 	now   func() time.Time
-	sleep func(time.Duration)
+	sleep func(context.Context, time.Duration)
 	house func() http.Header // the real app's own headers, once known
 }
 
@@ -53,7 +54,7 @@ var (
 )
 
 func newMaze(seed []byte, honey []string) *maze {
-	m := &maze{seed: seed, honey: honey, now: time.Now, sleep: time.Sleep}
+	m := &maze{seed: seed, honey: honey, now: time.Now, sleep: sleepCtx}
 	r := m.rnd("theme")
 	org := orgFirst[r.IntN(len(orgFirst))] + " " + orgSecond[r.IntN(len(orgSecond))]
 	short := strings.ToLower(strings.Fields(org)[0])
@@ -62,6 +63,16 @@ func newMaze(seed []byte, honey []string) *maze {
 }
 
 func (m *maze) t() *theme { return m.th.Load() }
+
+// sleepCtx waits like a slow query, but stops when the client hangs up.
+func sleepCtx(ctx context.Context, d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-ctx.Done():
+	}
+}
 
 // adopt makes the maze wear the real app's name, taken from its home page
 // title, so maze pages read as more of the same app. Only until the maze has

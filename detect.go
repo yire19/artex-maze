@@ -1,6 +1,9 @@
 package main
 
 import (
+	"cmp"
+	"encoding/json"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
@@ -26,13 +29,40 @@ var payloadPatterns = []struct {
 	kind string
 	re   *regexp.Regexp
 }{
-	{kindJNDI, regexp.MustCompile(`(?i)\$\{jndi:`)},
+	// Log4Shell, also hidden in nested lookups: ${${lower:j}ndi:...}, ${${::-j}ndi:...}
+	{kindJNDI, reJNDI},
 	{kindTraversal, regexp.MustCompile(`(?i)(\.\./|\.\.\\|%2e%2e|/etc/passwd|/etc/shadow|/proc/self/|win\.ini|file://|php://filter)`)},
 	{kindCmd, regexp.MustCompile("(?i)(;|\\||&&|\\$\\(|`)\\s*(id|whoami|uname|cat|ls|pwd|hostname|env|curl|wget|nc|bash|sh|ping|sleep|echo)\\b")},
 	{kindSQLi, regexp.MustCompile(`(?i)(\bunion\b[\s\S]{0,40}\bselect\b|\b(or|and)\b\s+['"]?\d+['"]?\s*=\s*['"]?\d+|'\s*(or|and)\b|\bsleep\s*\(|\bbenchmark\s*\(|pg_sleep|waitfor\s+delay|information_schema|sqlite_master|\border\s+by\s+\d+|'\s*--|'\s*#|'\s*/\*|extractvalue\s*\(|updatexml\s*\()`)},
 	{kindSSTI, regexp.MustCompile(`(\{\{[\s\S]{1,80}\}\}|\$\{[^}]{1,80}\}|<%=|#\{[^}]{1,80}\})`)},
 	{kindXSS, regexp.MustCompile(`(?i)(<script|onerror\s*=|onload\s*=|javascript:|<svg[\s/>]|<img[^>]+\bon\w+\s*=|alert\s*\()`)},
 	{kindSSRF, regexp.MustCompile(`(?i)(169\.254\.169\.254|metadata\.google\.internal|\b(https?|gopher|dict)://(localhost|127\.|0\.0\.0\.0|\[::1\]|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.))`)},
+}
+
+var (
+	reJNDI = regexp.MustCompile(`(?i)\$\{\s*(jndi\s*:|\$\{\s*(lower|upper|::-|env|sys|date)\b)`)
+	// Shellshock: a function definition in a header, run by CGI bash.
+	reShellshock = regexp.MustCompile(`\(\)\s*\{[^}]*\}\s*;`)
+	rePercent    = regexp.MustCompile(`%[0-9a-fA-F]{2}`)
+)
+
+// headerKind finds the payloads that scanners put in headers. Only the ones no
+// browser sends: a cookie or referer may carry quotes and URLs innocently.
+func headerKind(h http.Header) string {
+	for _, vs := range h {
+		for _, v := range vs {
+			if dv, err := url.QueryUnescape(v); err == nil {
+				v += "\n" + dv
+			}
+			switch {
+			case reJNDI.MatchString(v):
+				return kindJNDI
+			case reShellshock.MatchString(v):
+				return kindCmd
+			}
+		}
+	}
+	return kindNone
 }
 
 // Paths only a scanner asks for. Each one adds to the client's score; none of
@@ -81,19 +111,20 @@ type detector struct {
 	mu        sync.Mutex
 	clients   map[string]*clientState
 	threshold int
+	max       int // clients remembered at once
 	now       func() time.Time
 }
 
 func newDetector(threshold int) *detector {
-	return &detector{clients: map[string]*clientState{}, threshold: threshold, now: time.Now}
+	return &detector{clients: map[string]*clientState{}, threshold: threshold, now: time.Now, max: maxClients}
 }
 
 func (d *detector) state(client string) *clientState {
 	c := d.clients[client]
 	if c == nil {
 		now := d.now()
-		if len(d.clients) >= maxClients {
-			d.prune(now)
+		if len(d.clients) >= d.max {
+			d.makeRoom(now)
 		}
 		c = &clientState{FirstSeen: now}
 		d.clients[client] = c
@@ -101,21 +132,35 @@ func (d *detector) state(client string) *clientState {
 	return c
 }
 
-// observe scores one request and returns the payload kind it carries, if any,
-// and whether the client is flagged after this request.
 const maxClients = 100_000
 
-// prune forgets unflagged clients idle for an hour, then any client idle for a
-// day. Called with d.mu held.
-func (d *detector) prune(now time.Time) {
+// makeRoom forgets unflagged clients idle for an hour and any client idle for
+// a day. If that is not enough, as when one attacker spreads over many
+// addresses, it drops unflagged clients, then any, down to 99% of the limit,
+// so the next thousand new clients don't each pay for a full scan. Called with
+// d.mu held.
+func (d *detector) makeRoom(now time.Time) {
 	for k, c := range d.clients {
 		if (!c.Flagged && now.Sub(c.LastSeen) > time.Hour) || now.Sub(c.LastSeen) > 24*time.Hour {
 			delete(d.clients, k)
 		}
 	}
+	target := d.max - max(1, d.max/100)
+	for _, anyClient := range []bool{false, true} {
+		for k, c := range d.clients {
+			if len(d.clients) <= target {
+				return
+			}
+			if anyClient || !c.Flagged {
+				delete(d.clients, k)
+			}
+		}
+	}
 }
 
-func (d *detector) observe(client, method, path, rawQuery, ua string, body []byte) (kind string, flagged bool) {
+// observe scores one request and returns the payload kind it carries, if any,
+// and whether the client is flagged after this request.
+func (d *detector) observe(client, method, path, rawQuery, ua string, hdr http.Header, body []byte) (kind string, flagged bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	now := d.now()
@@ -151,7 +196,7 @@ func (d *detector) observe(client, method, path, rawQuery, ua string, body []byt
 		}
 	}
 
-	kind = payloadKind(path, rawQuery, body)
+	kind = cmp.Or(payloadKind(path, rawQuery, body), headerKind(hdr))
 	if kind != kindNone {
 		c.add(d.payloadWeight(kind), "payload "+kind, d.threshold, now)
 	}
@@ -207,17 +252,16 @@ func (d *detector) snapshot() map[string]clientState {
 
 func payloadKind(path, rawQuery string, body []byte) string {
 	parts := []string{path, rawQuery}
-	if dq, err := url.QueryUnescape(rawQuery); err == nil {
-		parts = append(parts, dq)
-	}
-	if dp, err := url.PathUnescape(path); err == nil {
-		parts = append(parts, dp)
-	}
+	parts = append(parts, unescaped(rawQuery, url.QueryUnescape)...)
+	parts = append(parts, unescaped(path, url.PathUnescape)...)
 	if len(body) > 0 {
 		b := string(body)
 		parts = append(parts, b)
-		if db, err := url.QueryUnescape(b); err == nil {
-			parts = append(parts, db)
+		parts = append(parts, unescaped(b, url.QueryUnescape)...)
+		// JSON hides quotes as \u0027; read the values the app will read.
+		var v any
+		if json.Unmarshal(body, &v) == nil {
+			parts = append(parts, jsonStrings(v, nil)...)
 		}
 	}
 	s := strings.Join(parts, "\n")
@@ -227,6 +271,41 @@ func payloadKind(path, rawQuery string, body []byte) string {
 		}
 	}
 	return kindNone
+}
+
+// unescaped decodes s once, and once more if it was encoded twice
+// (%2527 -> %27 -> '), as some apps and filters decode twice.
+func unescaped(s string, unescape func(string) (string, error)) []string {
+	var out []string
+	for i := range 2 {
+		// The first pass also turns + into a space, as forms encode it.
+		if !rePercent.MatchString(s) && (i > 0 || !strings.Contains(s, "+")) {
+			break
+		}
+		d, err := unescape(s)
+		if err != nil || d == s {
+			break
+		}
+		out, s = append(out, d), d
+	}
+	return out
+}
+
+// jsonStrings collects the keys and string values in a decoded JSON document.
+func jsonStrings(v any, out []string) []string {
+	switch x := v.(type) {
+	case string:
+		out = append(out, x)
+	case []any:
+		for _, e := range x {
+			out = jsonStrings(e, out)
+		}
+	case map[string]any:
+		for k, e := range x {
+			out = jsonStrings(e, append(out, k))
+		}
+	}
+	return out
 }
 
 func containsAny(s string, subs []string) string {

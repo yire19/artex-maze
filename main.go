@@ -82,7 +82,7 @@ func main() {
 	}
 	var logw io.Writer = os.Stderr
 	if cfg.logPath != "" {
-		f, err := os.OpenFile(cfg.logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		f, err := os.OpenFile(cfg.logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -99,7 +99,7 @@ func main() {
 		mode = ", observe only"
 	}
 	log.Printf("artex-maze on %s -> %s (honey %v%s)", cfg.listen, up, cfg.honey, mode)
-	srv := &http.Server{Addr: cfg.listen, Handler: s, ReadHeaderTimeout: 15 * time.Second}
+	srv := &http.Server{Addr: cfg.listen, Handler: s, ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10}
 	log.Fatal(srv.ListenAndServe())
 }
 
@@ -161,6 +161,20 @@ func newServer(cfg config, up *url.URL, seed []byte, logw io.Writer) *server {
 	return s
 }
 
+const (
+	maxInspect = 1 << 20 // request body bytes the detector reads
+	maxBuffer  = 4 << 20 // response body bytes buffered to check or bait
+	// maxScan is how much of a body the payload patterns read. Their cost
+	// grows with the input, about a second per MiB, and agents' payloads are
+	// short.
+	maxScan = 64 << 10
+)
+
+type readCloser struct {
+	io.Reader
+	io.Closer
+}
+
 func (s *server) clientKey(r *http.Request) string {
 	if s.cfg.trustXFF {
 		// The last address is the one the trusted proxy appended. Anything
@@ -179,16 +193,27 @@ func (s *server) clientKey(r *http.Request) string {
 	return host
 }
 
+// groupKey is who the detector scores. An IPv6 user holds a whole /64 and can
+// move within it freely, so the /64 is one client.
+func groupKey(ip string) string {
+	a := net.ParseIP(ip)
+	if a == nil || a.To4() != nil {
+		return ip
+	}
+	return a.Mask(net.CIDRMask(64, 128)).String() + "/64"
+}
+
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	r.Body.Close()
-	r.Body = io.NopCloser(bytes.NewReader(body))
-	client := s.clientKey(r)
-	allowed := s.allowed(client)
+	// Inspect the first MiB; the app still gets the whole body.
+	body, _ := io.ReadAll(io.LimitReader(r.Body, maxInspect))
+	r.Body = readCloser{io.MultiReader(bytes.NewReader(body), r.Body), r.Body}
+	ip := s.clientKey(r)
+	allowed := s.allowed(ip)
+	client := groupKey(ip)
 	kind, flagged := kindNone, false
 	if !allowed {
-		kind, flagged = s.det.observe(client, r.Method, r.URL.Path, r.URL.RawQuery, r.UserAgent(), body)
+		kind, flagged = s.det.observe(client, r.Method, r.URL.Path, r.URL.RawQuery, r.UserAgent(), r.Header, body[:min(len(body), maxScan)])
 	}
 
 	rec := &recorder{ResponseWriter: w, status: 200}
@@ -223,7 +248,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	s.count(decision)
 	s.events.write(map[string]any{
-		"t": start.UTC().Format(time.RFC3339Nano), "client": client, "method": r.Method, "path": r.URL.Path,
+		"t": start.UTC().Format(time.RFC3339Nano), "client": client, "ip": ip, "method": r.Method, "path": r.URL.Path,
 		"query": r.URL.RawQuery, "ua": r.UserAgent(), "kind": kind, "flagged": s.det.isFlagged(client),
 		"decision": decision, "status": rec.status, "bytes": rec.bytes, "ms": time.Since(start).Milliseconds(),
 	})
@@ -245,17 +270,23 @@ func (s *server) modifyResponse(resp *http.Response) error {
 	ct := resp.Header.Get("Content-Type")
 	learnName := p == "/" && resp.StatusCode == 200 && strings.Contains(ct, "html") && !s.named.Load()
 	textual := strings.Contains(ct, "html") || strings.Contains(ct, "json") || strings.Contains(ct, "text/plain")
-	if !textual || resp.ContentLength > 4<<20 || resp.Header.Get("Content-Encoding") != "" {
+	if !textual || streaming(ct) || resp.ContentLength > maxBuffer || resp.Header.Get("Content-Encoding") != "" {
 		if resp.StatusCode == 404 && r.Method == http.MethodGet {
 			s.real.Store(p, false)
 		}
 		return nil
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBuffer+1))
 	if err != nil {
+		resp.Body.Close()
 		return err
 	}
+	if len(body) > maxBuffer {
+		// Too big to check: send it on whole, untouched.
+		resp.Body = readCloser{io.MultiReader(bytes.NewReader(body), resp.Body), resp.Body}
+		return nil
+	}
+	resp.Body.Close()
 	if learnName {
 		s.learnName(body)
 	}
@@ -279,7 +310,7 @@ func (s *server) modifyResponse(resp *http.Response) error {
 			return nil
 		}
 	}
-	if !missing && resp.StatusCode == 200 && r.Method == http.MethodGet && info.kind == kindNone && len(body) < 256<<10 {
+	if !missing && resp.StatusCode == 200 && r.Method == http.MethodGet && info.kind == kindNone && len(body) < 256<<10 && shareable(r, resp) {
 		s.normal.Store(p, &cached{status: 200, ct: ct, body: body})
 	}
 	if s.cfg.bait && !s.cfg.observe {
@@ -291,6 +322,32 @@ func (s *server) modifyResponse(resp *http.Response) error {
 	}
 	setBody(resp, body)
 	return nil
+}
+
+// streaming content types are passed on as they arrive, never buffered.
+func streaming(ct string) bool {
+	return strings.Contains(ct, "stream") || strings.Contains(ct, "ndjson") || strings.Contains(ct, "json-seq")
+}
+
+// shareable reports whether an answer can be shown to someone else: the shield
+// replays it to attackers, so it must not belong to a signed-in user.
+func shareable(r *http.Request, resp *http.Response) bool {
+	if anyHeader(r.Header, credentialHeaders) || resp.Header.Get("Set-Cookie") != "" {
+		return false
+	}
+	cc := strings.ToLower(resp.Header.Get("Cache-Control"))
+	return !strings.Contains(cc, "private") && !strings.Contains(cc, "no-store")
+}
+
+var credentialHeaders = []string{"Cookie", "Authorization", "Proxy-Authorization", "X-Api-Key", "X-Auth-Token", "X-Access-Token", "X-Csrf-Token", "X-Xsrf-Token"}
+
+func anyHeader(h http.Header, names []string) bool {
+	for _, n := range names {
+		if h.Get(n) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // looksMissing reports whether the app answered p the way it answers paths it
@@ -425,7 +482,14 @@ func (s *server) shieldRespond(w http.ResponseWriter, r *http.Request) {
 	for k, v := range s.house.get() {
 		w.Header()[k] = v
 	}
-	if v, ok := s.normal.Load(r.URL.Path); ok {
+	v, ok := s.normal.Load(r.URL.Path)
+	if !ok && r.Method == http.MethodGet {
+		if c := s.fetchOrdinary(r); c != nil {
+			v, ok = c, true
+			s.normal.Store(r.URL.Path, c)
+		}
+	}
+	if ok {
 		c := v.(*cached)
 		w.Header().Set("Content-Type", c.ct)
 		w.WriteHeader(c.status)
@@ -437,6 +501,32 @@ func (s *server) shieldRespond(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	text(w, 400, "Bad Request")
+}
+
+// fetchOrdinary asks the app for the path itself, without the query, the body
+// or any credentials, so nothing of the attacker's reaches it. Only when the
+// path carries no payload of its own.
+func (s *server) fetchOrdinary(r *http.Request) *cached {
+	if payloadKind(r.URL.Path, "", nil) != kindNone {
+		return nil
+	}
+	u := *s.up
+	u.Path, u.RawPath, u.RawQuery = r.URL.Path, r.URL.RawPath, ""
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Accept", cmp.Or(r.Header.Get("Accept"), "*/*"))
+	resp, err := probeClient.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10+1))
+	if err != nil || resp.StatusCode != 200 || len(b) > 256<<10 || !shareable(req, resp) {
+		return nil
+	}
+	return &cached{status: 200, ct: resp.Header.Get("Content-Type"), body: b}
 }
 
 func (s *server) robotsBait() string {

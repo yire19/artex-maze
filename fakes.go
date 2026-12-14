@@ -113,7 +113,7 @@ func (m *maze) fakeSQL(w http.ResponseWriter, r *http.Request, at, param, val st
 	ncols := 3 + rr.IntN(6)
 	if s := reSleep.FindStringSubmatch(val); s != nil {
 		n, _ := strconv.Atoi(s[1] + s[2])
-		m.sleep(time.Duration(min(n, 10)) * time.Second)
+		m.sleep(r.Context(), time.Duration(min(n, 10))*time.Second)
 		m.apiListAt(w, r, at, url.Values{})
 		return
 	}
@@ -516,7 +516,7 @@ func (m *maze) fakeShell(w http.ResponseWriter, r *http.Request, val string) {
 		case "sleep":
 			if len(f) > 1 {
 				n, _ := strconv.Atoi(f[1])
-				m.sleep(time.Duration(min(n, 10)) * time.Second)
+				m.sleep(r.Context(), time.Duration(min(n, 10))*time.Second)
 			}
 		case "curl", "wget", "nc", "bash", "sh", "python3", "python", "perl":
 			// Never runs anything; a callback simply never arrives.

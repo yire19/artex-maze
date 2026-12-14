@@ -35,7 +35,8 @@ agent   ──► artex-maze ──► the maze            (fake portal, fake fi
    pages get a comment pointing at a "legacy portal". People don't see either.
 2. **Detect.** Each client gets a score. Requests to honey paths flag it at
    once, and so do attack-tool user agents and payloads no person sends
-   (command injection, `../../etc/passwd`, `${jndi:`, cloud metadata URLs). SQL
+   (command injection, `../../etc/passwd`, `${jndi:`, cloud metadata URLs),
+   also when JSON-escaped, double-encoded, or hidden in a header. SQL
    injection, XSS and template syntax need a second signal. Scanner probes
    (`/.env`, `/.git`, `/wp-admin`) and runs of 404s add to the score.
 3. **Maze.** A flagged client that asks for anything your app doesn't have gets
@@ -145,13 +146,16 @@ What this does not show yet:
 
 ## Limits
 
-- Detection is per client address. An agent that rotates addresses starts
-  from zero on each, though the honey paths flag a new address on its first
-  visit.
+- Detection is per client address, and per /64 for IPv6. An agent that
+  rotates addresses starts from zero on each, though the honey paths flag a
+  new address on its first visit.
 - A careful human attacker will notice the maze sooner than an agent does. The
   target here is autonomous agents and scanners.
-- The shield replays an endpoint's ordinary answer only once it has seen one;
-  before that it answers with an empty success or a 400.
+- The shield replays only answers the app gave to anonymous requests, never
+  what a signed-in user was shown. For a GET it has no answer for, it asks the
+  app for the bare path, without the query, the body or any credentials.
+  Other methods get an empty success or a 400.
+- Only the first 64 KiB of a request body is checked for payloads.
 - A SQL injection, XSS or template payload sent with a browser user agent and
   no other signal is below the threshold, and reaches your app.
 - Responses are not compressed, so bait can be added to HTML.
