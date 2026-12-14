@@ -75,7 +75,7 @@ docker run -d -p 80:8080 \
   -e MAZE_UPSTREAM=http://your-app:3000 \
   -e MAZE_SEED=$(openssl rand -hex 16) \
   -e MAZE_OBSERVE=true \
-  ghcr.io/yire19/artex-maze:v0.1.0
+  ghcr.io/yire19/artex-maze:v0.2.0
 ```
 
 or download a binary from [Releases](https://github.com/yire19/artex-maze/releases)
