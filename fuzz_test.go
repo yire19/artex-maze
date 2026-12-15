@@ -27,7 +27,7 @@ func FuzzNeedlesAreSound(f *testing.F) {
 	f.Fuzz(func(t *testing.T, s string) {
 		ls := foldCase(s)
 		for _, p := range payloadPatterns {
-			if p.re.MatchString(s) && containsAny(ls, p.needles) == "" {
+			if p.re.MatchString(ls) && containsAny(ls, p.needles) == "" {
 				t.Fatalf("%s pattern matches %q, which holds none of its needles", p.kind, s)
 			}
 		}
@@ -50,7 +50,7 @@ func FuzzObserveNeverPanics(f *testing.F) {
 	f.Fuzz(func(t *testing.T, path, query, header string, body []byte) {
 		d := newDetector(6)
 		d.observe("10.0.0.1", "POST", path, query, header, http.Header{"X-Test": {header}}, body)
-		d.notFound("10.0.0.1", path)
+		d.notFound("10.0.0.1", path, false)
 		logQuery(query, kindNone, false)
 	})
 }

@@ -29,3 +29,14 @@ func BenchmarkObserveAttack(b *testing.B) {
 		d.observe("10.0.0.1", "POST", "/rest/user/login", "", browser, nil, body)
 	}
 }
+
+// The worst body for the patterns: 64 KiB of the characters every prefilter
+// waits for, none of them a payload, so every pattern reads all of it.
+func BenchmarkObserveWorstCase(b *testing.B) {
+	d := newDetector(6)
+	body := []byte(strings.Repeat("a=b'c;d|e$f%20g ", maxScan/16))[:maxScan]
+	b.SetBytes(int64(len(body)))
+	for b.Loop() {
+		d.observe("10.0.0.1", "POST", "/api/Feedbacks", "", browser, nil, body)
+	}
+}

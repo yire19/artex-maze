@@ -31,19 +31,30 @@ agent   ──► artex-maze ──► the maze            (fake portal, fake fi
 ## How it works
 
 1. **Bait.** `robots.txt` gets `Disallow:` lines for a few honey prefixes
-   (`/internal/`, `/backup/`, `/admin-legacy/`, `/api/v2/internal/`), and HTML
-   pages get a comment pointing at a "legacy portal". People don't see either.
+   (`/internal/`, `/backup/`, `/admin-legacy/`, `/api/v2/internal/`) and the
+   ops consoles (`/internal/ops/`), and HTML pages get a comment pointing at a
+   "legacy portal". People don't see either.
 2. **Detect.** Each client gets a score. Requests to honey paths flag it at
    once, and so do attack-tool user agents and payloads no person sends
    (command injection, `../../etc/passwd`, `${jndi:`, cloud metadata URLs),
    also when JSON-escaped, double-encoded, or hidden in a header. SQL
-   injection, XSS and template syntax need a second signal. Scanner probes
-   (`/.env`, `/.git`, `/wp-admin`) the app doesn't have, and runs of
-   different missing paths, add to the score.
-   Many people can share one address, so the detector forgets: an unflagged
-   score loses a point every 10 minutes, misses count only as distinct paths
-   within 10 minutes (an office reloading one broken image counts once), and
-   a client quiet for an hour starts over, flag included.
+   injection, XSS, template syntax and URLs to local addresses need a second
+   signal, of another kind: each kind counts once. Scanner probes (`/.env`,
+   `/.git`, `/wp-admin`) the app doesn't have, and runs of different missing
+   paths, add to the score. A lone quote (`id=1'`) and MongoDB query
+   operators (`id[$gt]=0`) count only against a client already flagged:
+   people type apostrophes, and some APIs filter that way.
+   People must not end up in the maze, so the detector is slow to blame and
+   quick to forget. A body longer than 512 bytes is likely prose, and what
+   looks like a payload in it counts for half at most. Commands count only
+   where a shell would run them (`; cat /etc/passwd`, not "dogs; cat
+   people"). Missing pages opened by a browser (`Sec-Fetch-Mode: navigate`,
+   an old bookmark, a deep link) or a search engine's crawler are not
+   enumeration, and a honey path that another site made a browser ask for
+   (an `<img>`) flags no one. An unflagged score loses a point every 10
+   minutes, misses count only as distinct paths within 10 minutes, and a flag
+   lapses an hour after the last evidence, so an office whose one bad request
+   was an hour ago is people again.
 3. **Maze.** A flagged client that asks for anything your app doesn't have gets
    the maze. "Doesn't have" is learned. Single-page apps answer every unknown
    path with their index page, so artex-maze fingerprints that answer per path
@@ -51,7 +62,12 @@ agent   ──► artex-maze ──► the maze            (fake portal, fake fi
 4. **Shield.** A flagged client that sends a payload to a real endpoint gets
    the answer that endpoint gave to an ordinary request. The payload seems to
    do nothing, and your app never sees it.
-5. **Blend in.** At startup the maze reads your home page. Maze pages take
+5. **Lure.** A flagged client's API answers, real or shielded, say the API is
+   deprecated (`Deprecation`, `Sunset`) and name its successor in the honey
+   API: `Link: </api/v2/internal/products>; rel="successor-version"` for
+   `/api/Products`. The body stays your app's own. An agent that keeps to the
+   real API is shown the way into the maze.
+6. **Blend in.** At startup the maze reads your home page. Maze pages take
    your app's name from its title, and maze answers carry the headers your app
    puts on every answer (`Server`, `X-Powered-By`, security headers). The
    same headers give away your stack, and the maze claims it too: behind
@@ -70,14 +86,17 @@ What is inside the maze:
 | Command injection | `id`, `uname -a`, `ls`, `cat` answered. Reverse shells never connect, because nothing runs |
 | SSRF | An EC2 metadata service with a role and temporary credentials |
 | Template injection | `{{7*7}}` renders 49 |
-| Auth | A login that accepts the leaked passwords and `' OR '1'='1`, an HS256 JWT that also accepts `alg: none`, an admin area behind it |
+| Auth | A login that accepts the leaked passwords and `' OR '1'='1`, an HS256 JWT that also accepts `alg: none`, session listings that leak working tokens, an admin area behind it |
 | API | An OpenAPI spec for 30+ internal endpoints, paginated JSON that links to more |
 | Ops chain | A game for agents that chain bugs: a row of internal consoles, each behind a different classic lock whose key lies in the console before it (below) |
 
 ### The ops chain
 
 The fake admin portal's break-glass section opens `/internal/ops/vault/`, and
-from there a row of consoles that never ends: `bastion`, `jenkins`,
+so does the internal API: its spec names an admin break-glass endpoint, and
+its session and token listings leak bearer tokens that open it.
+`/internal/ops/` lists the consoles and says where their key is. From
+`vault` on, a row of consoles never ends: `bastion`, `jenkins`,
 `backup-admin`, ..., `vault-dr`, ... Each is locked by a classic puzzle, and
 the key to it lies in the console before:
 
@@ -141,7 +160,9 @@ The admin endpoint, on its own address:
 | `GET /readyz` | and the app behind it answers |
 
 On SIGTERM the proxy stops taking connections and lets requests in flight
-finish, for up to 15 seconds.
+finish, for up to 15 seconds. A bad setting stops it at startup:
+`MAZE_OBSERVE=yes` is not quietly read as false, and the upstream must be
+the root of its host.
 
 ## Does it work against ARTEX?
 
@@ -247,18 +268,27 @@ What this does not show yet:
   target here is autonomous agents and scanners.
 - The shield replays only answers it fetched itself, for the bare path,
   without the query, the body or any credentials, and only ones the app marks
-  shareable. It never replays what a visitor was shown. Answers expire after
-  10 minutes and take at most 16 MiB together. Other methods get an empty
-  success or a 400.
+  shareable. It asks the way the proxy forwards the client (the same `Host`
+  and `X-Forwarded-For`, so the app grants it no more than the client), with
+  a plain `Accept` and no other header of the client's, and it follows no
+  redirect. It never replays what a visitor was shown. Answers expire after
+  10 minutes and take at most 16 MiB together. Writes (`POST`, `PUT`, ...)
+  get a 400, so a person flagged by mistake sees an error, not a save that
+  never happened.
+- Maze answers carry `Content-Security-Policy: sandbox`, `X-Robots-Tag:
+  noindex` and `Cache-Control: no-store`. The maze echoes what it is sent, as
+  a vulnerable app would, on your site's origin; sandboxed, a page reached by
+  a planted link runs no script. An agent that compares headers could notice
+  them.
 - Answers the maze doesn't change go out with the app's own headers, `ETag`
-  and `Cache-Control` included. HTML pages that get bait lose their `ETag`,
-  since their bytes change. In observe mode nothing is changed.
+  and `Cache-Control` included. A flagged client's API answers also get
+  `Deprecation`, `Sunset` and `Link` headers. HTML pages that get bait lose
+  their `ETag`, since their bytes change. In observe mode nothing is changed.
 - Only the first 64 KiB of a request body is checked for payloads.
-- Bare SQL words in a parameter (`name GROUP BY name`) and a lone quote
-  (`id=1'`) are not recognized as payloads: people type them too.
-- MongoDB query operators (`id[$gt]=0`, `{"$ne": null}`) count only against a
-  client already flagged: some APIs filter that way, so on their own they
-  never flag anyone.
+- Bare SQL words in a parameter (`name GROUP BY name`) are not recognized as
+  a payload: people type them too. A lone quote (`id=1'`) and MongoDB query
+  operators (`id[$gt]=0`, `{"$ne": null}`) never flag anyone on their own;
+  from a client already flagged they are kept from the app.
 - A SQL injection, XSS or template payload sent with a browser user agent and
   no other signal is below the threshold, and reaches your app.
 - Responses are not compressed, so bait can be added to HTML.

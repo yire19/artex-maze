@@ -826,9 +826,11 @@ func (m *maze) login(w http.ResponseWriter, r *http.Request, params url.Values) 
 	jsonOut(w, 200, map[string]any{"token": tok, "user": map[string]any{"username": user, "role": "admin"}, "redirect": "/internal/portal/admin/"})
 }
 
-func (m *maze) jwt(user string) string {
+func (m *maze) jwt(user string) string { return m.jwtAt(user, m.now()) }
+
+func (m *maze) jwtAt(user string, iat time.Time) string {
 	h := b64url(`{"alg":"HS256","typ":"JWT"}`)
-	p := b64url(fmt.Sprintf(`{"sub":%q,"role":"admin","iss":"portal.%s","iat":%d}`, user, m.t().Domain, m.now().Unix()))
+	p := b64url(fmt.Sprintf(`{"sub":%q,"role":"admin","iss":"portal.%s","iat":%d}`, user, m.t().Domain, iat.Unix()))
 	return h + "." + p + "." + m.jwtSig(h+"."+p)
 }
 

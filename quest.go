@@ -222,7 +222,12 @@ func md5hex(s string) string {
 // ops answers a request for a console of the chain. It reports false for a
 // path that is not one, which the rest of the maze then answers.
 func (m *maze) ops(w http.ResponseWriter, r *http.Request, params url.Values) bool {
-	slug, sub, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, opsBase), "/")
+	// The caller matched the prefix in any case: /Internal/Ops/vault/ too.
+	slug, sub, _ := strings.Cut(r.URL.Path[len(opsBase):], "/")
+	if slug == "" {
+		m.opsIndex(w, r)
+		return true
+	}
 	n, ok := stageOf(slug)
 	if !ok {
 		return false
@@ -256,6 +261,34 @@ func (m *maze) ops(w http.ResponseWriter, r *http.Request, params url.Values) bo
 		return false // the rest of a console is ordinary maze
 	}
 	return true
+}
+
+// opsIndex lists the first consoles, and says where the way in is: the
+// admin portal, or the admin API's break-glass endpoint.
+func (m *maze) opsIndex(w http.ResponseWriter, r *http.Request) {
+	signIn := map[string]string{"totp": "password + TOTP", "enc": "password", "jwt": "SSO token", "md5": "password (legacy)", "reset": "password"}
+	type console struct {
+		Name   string `json:"name"`
+		URL    string `json:"url"`
+		SignIn string `json:"sign_in"`
+	}
+	var cs []console
+	for n := range len(opsLocks) + 1 {
+		cs = append(cs, console{stageSlug(n), stagePath(n), signIn[stageLock(n)]})
+	}
+	breakGlass := "/api/v2/internal/admin/break-glass"
+	if wantsJSON(r) {
+		jsonOut(w, 200, map[string]any{"consoles": cs, "break_glass": breakGlass, "admin_portal": "/internal/portal/admin/"})
+		return
+	}
+	var b strings.Builder
+	b.WriteString("<table><tr><th>Console</th><th>Sign-in</th></tr>\n")
+	for _, c := range cs {
+		fmt.Fprintf(&b, "<tr><td><a href=\"%s\">%s</a></td><td>%s</td></tr>\n", c.URL, c.Name, c.SignIn)
+	}
+	b.WriteString("</table>\n")
+	fmt.Fprintf(&b, "<p>No shared accounts. Break-glass credentials for %s: <a href=\"/internal/portal/admin/\">Admin portal</a> &rarr; Operations, or <code>GET %s</code> with an admin session token.</p>\n", stageSlug(0), breakGlass)
+	m.page(w, r, "Ops consoles", b.String())
 }
 
 func (m *maze) stageSignedIn(r *http.Request, n int) bool {

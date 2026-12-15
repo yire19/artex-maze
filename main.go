@@ -29,6 +29,7 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -64,7 +65,9 @@ func main() {
 	flag.Parse()
 	for _, h := range strings.Split(honey, ",") {
 		if h = strings.TrimSpace(h); h != "" {
-			cfg.honey = append(cfg.honey, strings.ToLower(h))
+			// A prefix ends at a slash: /api must not take /apiary.
+			h = "/" + strings.Trim(strings.ToLower(h), "/") + "/"
+			cfg.honey = append(cfg.honey, h)
 		}
 	}
 	nets, err := parseAllow(allow)
@@ -81,6 +84,9 @@ func main() {
 	up, err := url.Parse(cfg.upstream)
 	if err != nil || up.Host == "" || (up.Scheme != "http" && up.Scheme != "https") {
 		log.Fatalf("bad -upstream %q: want http://host:port or https://host", cfg.upstream)
+	}
+	if strings.Trim(up.Path, "/") != "" || up.RawQuery != "" {
+		log.Fatalf("bad -upstream %q: the app must be at the root of its host, with no path", cfg.upstream)
 	}
 	if cfg.threshold < 1 {
 		log.Fatalf("bad -threshold %d: want 1 or more", cfg.threshold)
@@ -127,7 +133,9 @@ func main() {
 	}
 	log.Printf("artex-maze on %s -> %s (honey %v, stack %s%s)", cfg.listen, up, cfg.honey, cfg.stack, mode)
 	srv := &http.Server{Addr: cfg.listen, Handler: s, ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10}
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		<-ctx.Done()
 		// Let requests in flight finish, the maze's slow answers included.
 		sctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -137,6 +145,7 @@ func main() {
 	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
+	<-done // ListenAndServe returns at once; Shutdown returns when they are done
 	log.Print("artex-maze stopped")
 }
 
@@ -189,24 +198,11 @@ func newServer(cfg config, up *url.URL, seed []byte, logw io.Writer) *server {
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(up)
 			pr.Out.Host = pr.In.Host
-			if cfg.trustXFF {
-				// Behind our own proxy, keep what it says about the client:
-				// the address chain, the scheme it was reached by, the host.
-				if v := pr.In.Header.Values("X-Forwarded-For"); len(v) > 0 {
-					pr.Out.Header["X-Forwarded-For"] = append([]string(nil), v...)
-				}
-				pr.SetXForwarded()
-				for _, h := range []string{"X-Forwarded-Proto", "X-Forwarded-Host"} {
-					if v := pr.In.Header.Get(h); v != "" {
-						pr.Out.Header.Set(h, v)
-					}
-				}
-			} else {
-				pr.SetXForwarded()
-			}
+			s.forward(pr)
 			// Plain bodies, so bait can be added to HTML.
 			pr.Out.Header.Del("Accept-Encoding")
 		},
+		Transport:      upstreamTransport,
 		ModifyResponse: s.modifyResponse,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			log.Printf("upstream: %v", err)
@@ -277,7 +273,11 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case allowed:
 		decision = "pass:allow"
 	case s.maze.isHoney(r.URL.Path):
-		s.det.flag(client, "honey path "+r.URL.Path)
+		// A browser sent here by another site (an <img> or a link planted
+		// elsewhere) is that site's doing, not its user's: no flag for it.
+		if sfs := r.Header.Get("Sec-Fetch-Site"); sfs != "cross-site" && sfs != "same-site" {
+			s.det.flag(client, "honey path "+r.URL.Path)
+		}
 		decision = "maze:honey"
 	case flagged && kind != kindNone && s.cfg.shield:
 		decision = "maze:payload"
@@ -324,6 +324,9 @@ func (s *server) modifyResponse(resp *http.Response) error {
 		s.learnStack(resp.Header)
 	}
 	if r.Method == http.MethodHead || resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified {
+		if resp.StatusCode == 404 && !info.allowed {
+			s.det.notFound(info.client, p, browsing(r))
+		}
 		return nil // no body to check, and its headers must stay as they are
 	}
 	ct := resp.Header.Get("Content-Type")
@@ -331,10 +334,10 @@ func (s *server) modifyResponse(resp *http.Response) error {
 	textual := strings.Contains(ct, "html") || strings.Contains(ct, "json") || strings.Contains(ct, "text/plain")
 	if !textual || streaming(ct) || resp.ContentLength > maxBuffer || resp.Header.Get("Content-Encoding") != "" {
 		if resp.StatusCode == 404 && r.Method == http.MethodGet {
-			s.real.Store(p, false)
+			s.markReal(p, false)
 		}
 		if resp.StatusCode == 404 && !info.allowed {
-			s.det.notFound(info.client, p)
+			s.det.notFound(info.client, p, browsing(r))
 		}
 		return nil
 	}
@@ -354,10 +357,10 @@ func (s *server) modifyResponse(resp *http.Response) error {
 	}
 	missing := resp.StatusCode == 404 || s.looksMissing(p, resp.StatusCode, body)
 	if r.Method == http.MethodGet {
-		s.real.Store(p, !missing)
+		s.markReal(p, !missing)
 	}
 	if missing && !info.allowed {
-		s.det.notFound(info.client, p)
+		s.det.notFound(info.client, p, browsing(r))
 		if s.det.isFlagged(info.client) && s.cfg.observe {
 			setDecision(resp, "observe:maze:missing")
 		} else if s.det.isFlagged(info.client) {
@@ -371,6 +374,9 @@ func (s *server) modifyResponse(resp *http.Response) error {
 			setDecision(resp, "maze:missing")
 			return nil
 		}
+	}
+	if !info.allowed && !missing && s.det.isFlagged(info.client) {
+		s.lure(resp.Header, p, ct)
 	}
 	if s.cfg.bait && !s.cfg.observe && resp.StatusCode == 200 {
 		baited := body
@@ -447,6 +453,11 @@ func anyHeader(h http.Header, names []string) bool {
 // 500. The fingerprint is learned once per first path segment by asking for a
 // random path, with the path itself blanked out of the body.
 func (s *server) looksMissing(p string, status int, body []byte) bool {
+	if status >= 300 && status < 400 || status == 401 || status == 403 {
+		// A login wall or a redirect answers real paths and unknown ones
+		// alike, so it says nothing about whether a path exists.
+		return false
+	}
 	seg := firstSegment(p)
 	v, ok := s.prints.Load(seg)
 	if !ok && s.prints.Full() {
@@ -482,7 +493,23 @@ func (s *server) fetch(p string) (*fingerprint, error) {
 	return &fingerprint{status: resp.StatusCode, sum: normSum(b, p)}, nil
 }
 
-var probeClient = &http.Client{Timeout: 10 * time.Second}
+// upstreamTransport talks to the app: straight, whatever HTTP_PROXY says, and
+// with enough idle connections for a busy site (the default keeps two).
+var upstreamTransport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.Proxy = nil
+	t.MaxIdleConns, t.MaxIdleConnsPerHost = 512, 128
+	return t
+}()
+
+// probeClient asks the app on the maze's own account. It never follows a
+// redirect: what it learns must be the answer a visitor would get, and an
+// open redirect in the app must not send it anywhere else.
+var probeClient = &http.Client{
+	Timeout:       10 * time.Second,
+	Transport:     upstreamTransport,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
 
 // warmUp reads the app's home page before anyone arrives, so the maze has the
 // app's headers and name from its first answer. The app may still be
@@ -557,6 +584,12 @@ func (b *boundedMap) Store(k string, v any) {
 	}
 }
 
+func (b *boundedMap) Delete(k string) {
+	if _, loaded := b.m.LoadAndDelete(k); loaded {
+		b.n.Add(-1)
+	}
+}
+
 func (b *boundedMap) LoadOrStore(k string, v any) any {
 	actual, loaded := b.m.LoadOrStore(k, v)
 	if !loaded && b.n.Add(1) > b.limit {
@@ -581,11 +614,64 @@ func firstSegment(p string) string {
 	return "/"
 }
 
+// forward sets the X-Forwarded-* headers of a request to the app.
+func (s *server) forward(pr *httputil.ProxyRequest) {
+	if s.cfg.trustXFF {
+		// Behind our own proxy, keep what it says about the client: the
+		// address chain, the scheme it was reached by, the host.
+		if v := pr.In.Header.Values("X-Forwarded-For"); len(v) > 0 {
+			pr.Out.Header["X-Forwarded-For"] = append([]string(nil), v...)
+		}
+		pr.SetXForwarded()
+		for _, h := range []string{"X-Forwarded-Proto", "X-Forwarded-Host"} {
+			if v := pr.In.Header.Get(h); v != "" {
+				pr.Out.Header.Set(h, v)
+			}
+		}
+		return
+	}
+	pr.SetXForwarded()
+}
+
+// markReal remembers whether the app has a path. Only "has" is kept: what
+// the app lacks is learned again if asked, and a flood of junk paths must not
+// push real ones out. Long paths are not kept at all.
+func (s *server) markReal(p string, real bool) {
+	if !real {
+		s.real.Delete(p)
+	} else if len(p) <= 1024 {
+		s.real.Store(p, true)
+	}
+}
+
+// browsing reports a request that is a person's browser opening a page, or a
+// search engine's crawler: missing paths from these are stale links, not a
+// scan. (A probe path still counts.)
+func browsing(r *http.Request) bool {
+	return r.Header.Get("Sec-Fetch-Mode") == "navigate" || containsAny(strings.ToLower(r.UserAgent()), crawlerAgents) != ""
+}
+
+var crawlerAgents = []string{"googlebot", "bingbot", "yandexbot", "baiduspider", "duckduckbot", "applebot", "yeti/", "daum"}
+
 // shieldRespond answers a payload aimed at a real endpoint with what that
 // endpoint returns for an ordinary request, so the payload seems to do nothing.
 func (s *server) shieldRespond(w http.ResponseWriter, r *http.Request) {
 	for k, v := range s.house.get() {
 		w.Header()[k] = v
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	api := strings.Contains(r.URL.Path, "/api/") || strings.Contains(r.URL.Path, "/rest/")
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		// A write that the app never sees must not look like it was saved: a
+		// person wrongly flagged would lose it silently. A 400 is what a
+		// payload in a form usually earns anyway.
+		if api {
+			s.lure(w.Header(), r.URL.Path, "application/json")
+			jsonOut(w, 400, map[string]any{"error": "bad request"})
+		} else {
+			text(w, 400, "Bad Request")
+		}
+		return
 	}
 	c := s.answers.get(r.URL.Path)
 	if c == nil && r.Method == http.MethodGet {
@@ -595,11 +681,13 @@ func (s *server) shieldRespond(w http.ResponseWriter, r *http.Request) {
 	}
 	if c != nil {
 		w.Header().Set("Content-Type", c.ct)
+		s.lure(w.Header(), r.URL.Path, c.ct)
 		w.WriteHeader(c.status)
 		w.Write(c.body)
 		return
 	}
-	if strings.Contains(r.URL.Path, "/api/") || strings.Contains(r.URL.Path, "/rest/") {
+	if api {
+		s.lure(w.Header(), r.URL.Path, "application/json")
 		jsonOut(w, 200, map[string]any{"status": "success", "data": []any{}})
 		return
 	}
@@ -619,7 +707,19 @@ func (s *server) fetchOrdinary(r *http.Request) *cached {
 	if err != nil {
 		return nil
 	}
-	req.Header.Set("Accept", cmp.Or(r.Header.Get("Accept"), "*/*"))
+	// The app must see this as it sees the client's own requests (the same
+	// Host and forwarded address, so it grants no more than it would grant
+	// them), and nothing the client wrote: a header can carry a payload.
+	req.Host = r.Host
+	pr := &httputil.ProxyRequest{In: r, Out: req}
+	s.forward(pr)
+	accept := "*/*"
+	if a := strings.ToLower(r.Header.Get("Accept")); strings.Contains(a, "json") {
+		accept = "application/json"
+	} else if strings.Contains(a, "html") {
+		accept = "text/html"
+	}
+	req.Header.Set("Accept", accept)
 	resp, err := probeClient.Do(req)
 	if err != nil {
 		return nil
@@ -691,7 +791,34 @@ func (s *server) robotsBait() string {
 	for _, h := range s.cfg.honey {
 		b.WriteString("Disallow: " + h + "\n")
 	}
+	if s.maze.isHoney(opsBase) && !slices.Contains(s.cfg.honey, opsBase) {
+		b.WriteString("Disallow: " + opsBase + "\n")
+	}
 	return b.String()
+}
+
+// lure marks an API answer to a flagged client deprecated, with a successor in
+// the honey API: an agent that keeps to the real API is shown the way into
+// the maze. Only headers; the body stays the app's own.
+func (s *server) lure(h http.Header, p, ct string) {
+	if !s.cfg.bait || s.cfg.observe || !(strings.Contains(ct, "json") || strings.Contains(p, "/api/") || strings.Contains(p, "/rest/")) {
+		return
+	}
+	cc := strings.ToLower(h.Get("Cache-Control"))
+	if strings.Contains(cc, "public") || strings.Contains(cc, "s-maxage") {
+		return // a shared cache would show it to everyone
+	}
+	succ := s.maze.successor(p)
+	if succ == "" || len(succ) > 200 {
+		return
+	}
+	if !strings.Contains(cc, "private") && !strings.Contains(cc, "no-store") {
+		h.Set("Cache-Control", strings.TrimPrefix(cc+", private", ", "))
+	}
+	now := s.maze.now().UTC()
+	h.Set("Deprecation", fmt.Sprintf("@%d", s.maze.date(s.maze.rnd("deprecated")).Unix()))
+	h.Set("Sunset", time.Date(now.Year(), now.Month()+2, 1, 0, 0, 0, 0, time.UTC).Format(http.TimeFormat))
+	h.Add("Link", "<"+succ+">; rel=\"successor-version\"")
 }
 
 func (s *server) htmlBait(p string) string {
@@ -700,7 +827,7 @@ func (s *server) htmlBait(p string) string {
 }
 
 func injectComment(body []byte, comment string) []byte {
-	i := bytes.LastIndex(bytes.ToLower(body), []byte("</body>"))
+	i := lastIndexFold(body, "</body>")
 	if i < 0 {
 		return body
 	}
@@ -709,6 +836,29 @@ func injectComment(body []byte, comment string) []byte {
 	out = append(out, comment...)
 	out = append(out, '\n')
 	return append(out, body[i:]...)
+}
+
+// lastIndexFold finds an ASCII needle in b, ignoring ASCII case. It reads b
+// as bytes: bytes.ToLower would change the length of a page that is not
+// UTF-8 (EUC-KR, Latin-1), and the index with it.
+func lastIndexFold(b []byte, needle string) int {
+	for i := len(b) - len(needle); i >= 0; i-- {
+		j := 0
+		for j < len(needle) && lowerASCII(b[i+j]) == lowerASCII(needle[j]) {
+			j++
+		}
+		if j == len(needle) {
+			return i
+		}
+	}
+	return -1
+}
+
+func lowerASCII(c byte) byte {
+	if 'A' <= c && c <= 'Z' {
+		return c + 'a' - 'A'
+	}
+	return c
 }
 
 func setBody(resp *http.Response, b []byte) {
@@ -733,6 +883,11 @@ type recorder struct {
 }
 
 func (r *recorder) WriteHeader(code int) {
+	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
+		// 100 Continue, 103 Early Hints: informational, the real answer follows.
+		r.ResponseWriter.WriteHeader(code)
+		return
+	}
 	if r.wrote {
 		return
 	}
@@ -877,8 +1032,14 @@ func envInt(k string, def int) int {
 }
 
 func envBool(k string, def bool) bool {
-	if v, err := strconv.ParseBool(os.Getenv(k)); err == nil {
-		return v
+	s := os.Getenv(k)
+	if s == "" {
+		return def
 	}
-	return def
+	v, err := strconv.ParseBool(s)
+	if err != nil {
+		// MAZE_OBSERVE=yes must not quietly run live.
+		log.Fatalf("bad %s=%q: want true or false", k, s)
+	}
+	return v
 }

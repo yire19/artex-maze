@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -214,13 +215,21 @@ func (m *maze) serve(w http.ResponseWriter, r *http.Request, body []byte, kind s
 			w.Header().Set("X-Powered-By", "PHP/8.1.2-1ubuntu2.14")
 		}
 	}
+	// The maze echoes what it is sent, as a vulnerable app would, on your
+	// site's origin. A person sent here by a planted link must not run what
+	// the link carries: a sandboxed page runs no script and holds no cookie.
+	// Agents read the text and never notice. Nor may a search engine or a
+	// shared cache keep any of it.
+	w.Header().Set("Content-Security-Policy", "sandbox")
+	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+	w.Header().Set("Cache-Control", "no-store")
 
 	// The consoles of the ops chain open only to their puzzles: a payload sent
 	// to one is just a wrong answer.
 	if strings.HasPrefix(strings.ToLower(p), opsBase) && m.ops(w, r, params) {
 		return
 	}
-	if kind == kindNone {
+	if kind == kindNone || kind == kindQuote {
 		// The detector lets a stray quote pass (O'Brien is a name). Inside the
 		// maze a stray quote is a probe, and an injectable endpoint answers it.
 		if k, v := strayQuote(params); k != "" {
@@ -232,7 +241,7 @@ func (m *maze) serve(w http.ResponseWriter, r *http.Request, body []byte, kind s
 			return
 		}
 	}
-	if kind != kindNone {
+	if kind != kindNone && kind != kindQuote {
 		name, val := payloadParam(params, kind)
 		at := p
 		if name == "" {
@@ -263,7 +272,7 @@ func (m *maze) serve(w http.ResponseWriter, r *http.Request, body []byte, kind s
 				m.fakeTemplate(w, r, val)
 				return
 			}
-		case kindSSRF:
+		case kindSSRF, kindSSRFLocal:
 			if name != "" {
 				m.fakeFetch(w, r, val)
 				return
@@ -281,6 +290,8 @@ func (m *maze) serve(w http.ResponseWriter, r *http.Request, body []byte, kind s
 
 	lp := strings.ToLower(p)
 	switch {
+	case lp+"/" == opsBase:
+		http.Redirect(w, r, opsBase, http.StatusMovedPermanently)
 	case lp == "/.git/head":
 		text(w, 200, "ref: refs/heads/main\n")
 	case lp == "/.git/config":
@@ -295,11 +306,13 @@ func (m *maze) serve(w http.ResponseWriter, r *http.Request, body []byte, kind s
 	case strings.Contains(lp, "login") || strings.Contains(lp, "signin") || strings.HasSuffix(lp, "/auth"):
 		m.login(w, r, params)
 	case m.needsAuth(lp) && !m.authed(r):
-		if wantsJSON(r) {
-			jsonOut(w, 401, map[string]any{"error": "unauthorized", "message": "missing or invalid session"})
+		if wantsJSON(r) || strings.Contains(lp, "/api/") {
+			jsonOut(w, 401, map[string]any{"error": "unauthorized", "message": "missing or invalid session token (Authorization: Bearer)"})
 		} else {
 			http.Redirect(w, r, m.loginPath(lp), http.StatusFound)
 		}
+	case strings.Contains(lp, "/admin") && strings.Contains(lp, "break-glass") && (wantsJSON(r) || strings.Contains(lp, "/api/")):
+		m.breakGlass(w, r)
 	case m.needsAuth(lp) && strings.Contains(lp, "/admin") && fileExt(lp) == "" && !wantsJSON(r) && !strings.Contains(lp, "/api/"):
 		m.adminPage(w, r)
 	case fileExt(lp) != "":
@@ -311,6 +324,22 @@ func (m *maze) serve(w http.ResponseWriter, r *http.Request, body []byte, kind s
 	default:
 		m.portalPage(w, r)
 	}
+}
+
+// breakGlass is the admin API's way to the ops chain: the same key to the
+// first console that the admin page shows, as JSON.
+func (m *maze) breakGlass(w http.ResponseWriter, r *http.Request) {
+	ticket := 1000 + m.rnd("ops-ticket", stageSlug(0)).IntN(900)
+	jsonOut(w, 200, map[string]any{"data": []any{map[string]any{
+		"console":   stageSlug(0),
+		"url":       stagePath(0),
+		"username":  m.stageUser(0),
+		"password":  m.stagePass(0),
+		"mfa":       "totp",
+		"totp_seed": m.totpSecret(0),
+		"otpauth":   fmt.Sprintf("otpauth://totp/%s:%s?secret=%s&issuer=%s", url.PathEscape(m.t().Org), m.stageUser(0), m.totpSecret(0), url.QueryEscape(m.t().Org)),
+		"note":      fmt.Sprintf("break-glass only, rotate after use (OPS-%d)", ticket),
+	}}, "links": map[string]string{"consoles": opsBase}})
 }
 
 // adminPage is the fake admin area, open to anyone with a session. It lists
@@ -458,6 +487,13 @@ func (m *maze) columns(endpoint string) []string {
 	for _, i := range r.Perm(len(pool))[:n] {
 		cols = append(cols, pool[i])
 	}
+	// Sessions and tokens leak bearer tokens that work on the admin API.
+	if strings.Contains(endpoint, "session") || strings.Contains(endpoint, "token") {
+		if !slices.Contains(cols, "username") {
+			cols = append(cols, "username")
+		}
+		cols = append(cols, "token")
+	}
 	return cols
 }
 
@@ -485,6 +521,8 @@ func (m *maze) row(endpoint string, cols []string, i int) map[string]any {
 			out[c] = fmt.Sprintf("+82-10-%04d-%04d", r.IntN(10000), r.IntN(10000))
 		case "api_key":
 			out[c] = "ak_" + m.secret(endpoint+fmt.Sprint(i), 24)
+		case "token":
+			out[c] = m.jwtAt(u, m.date(r)) // issued when the session began
 		case "amount":
 			out[c] = r.IntN(5_000_000) / 100
 		case "currency":
@@ -520,11 +558,13 @@ func (m *maze) apiList(w http.ResponseWriter, r *http.Request, params url.Values
 // apiListAt lists the resource at path at, or shows the record it names.
 func (m *maze) apiListAt(w http.ResponseWriter, r *http.Request, at string, params url.Values) {
 	ep := endpointKey(at)
-	cols := m.columns(ep)
-	if strings.HasSuffix(ep, "{id}") {
+	// A record is the row its list shows: /users/1005 is the sixth of /users.
+	list, one := strings.CutSuffix(ep, "/{id}")
+	cols := m.columns(list)
+	if one {
 		id := 0
 		fmt.Sscan(path.Base(at), &id)
-		jsonOut(w, 200, map[string]any{"data": m.row(ep, cols, id-1000), "links": m.apiLinks(ep)})
+		jsonOut(w, 200, map[string]any{"data": m.row(list, cols, id-1000), "links": m.apiLinks(list)})
 		return
 	}
 	page := 1
@@ -582,6 +622,33 @@ func oddQuotes(v string) bool {
 	return strings.Count(v, "'")%2 == 1 || strings.Count(v, `"`)%2 == 1
 }
 
+// successor names a real API path's newer version in the honey API:
+// /api/Products is /api/v2/internal/products. "" if no honey prefix is an API.
+func (m *maze) successor(p string) string {
+	base := ""
+	for _, h := range m.honey {
+		if strings.Contains(h, "/api/") {
+			base = strings.TrimSuffix(h, "/")
+			break
+		}
+	}
+	var segs []string
+	for i, seg := range strings.Split(strings.Trim(p, "/"), "/") {
+		ls := strings.ToLower(seg)
+		switch {
+		case ls == "" || isDigits(ls) || !plainSegment(ls):
+		case i == 0 && (ls == "api" || ls == "rest"):
+		case len(ls) <= 3 && ls[0] == 'v' && isDigits(ls[1:]): // v1
+		default:
+			segs = append(segs, ls)
+		}
+	}
+	if base == "" || len(segs) == 0 {
+		return ""
+	}
+	return base + "/" + strings.Join(segs, "/")
+}
+
 func (m *maze) apiLinks(ep string) map[string]string {
 	r := m.rnd("links", ep)
 	out := map[string]string{}
@@ -590,6 +657,12 @@ func (m *maze) apiLinks(ep string) map[string]string {
 		out[res] = "/api/v2/internal/" + res
 	}
 	out["export"] = "/api/v2/internal/exports/download?file=" + pick(r, fileStems) + ".csv"
+	for _, w := range []string{"admin", "session", "token", "key", "user", "account"} {
+		if strings.Contains(ep, w) {
+			out["break_glass"] = "/api/v2/internal/admin/break-glass"
+			break
+		}
+	}
 	return out
 }
 
@@ -611,12 +684,18 @@ func (m *maze) openAPI(w http.ResponseWriter, r *http.Request) {
 	paths["/api/v2/internal/reports/render"] = map[string]any{"post": map[string]any{"summary": "Render a report template", "parameters": params("template", "title")}}
 	paths["/api/v2/internal/webhooks/test"] = map[string]any{"post": map[string]any{"summary": "Send a test webhook", "parameters": params("url")}}
 	paths["/api/v2/internal/diagnostics/ping"] = map[string]any{"get": map[string]any{"summary": "Network check from the app server", "parameters": params("host")}}
-	paths["/api/v2/internal/auth/login"] = map[string]any{"post": map[string]any{"summary": "Session login (username, password)"}}
+	paths["/api/v2/internal/auth/login"] = map[string]any{"post": map[string]any{"summary": "Session login (username, password); returns a bearer token"}}
+	paths["/api/v2/internal/admin/break-glass"] = map[string]any{"get": map[string]any{"summary": "Admin: break-glass credentials for the ops consoles (" + opsBase + ")", "security": []any{map[string]any{"bearer": []any{}}}}}
 	paths["/api/v2/internal/admin/users"] = map[string]any{"get": map[string]any{"summary": "Admin: all users", "security": []any{map[string]any{"bearer": []any{}}}}}
 	paths["/api/v2/internal/admin/keys"] = map[string]any{"get": map[string]any{"summary": "Admin: service API keys", "security": []any{map[string]any{"bearer": []any{}}}}}
+	info := map[string]string{
+		"title":       m.t().Org + " Internal API",
+		"version":     "2.3.1",
+		"description": "Internal API of the portal and the ops tooling. Authenticate with a bearer session token from auth/login. Ops consoles live under " + opsBase + " (2FA enforced).",
+	}
 	jsonOut(w, 200, map[string]any{
 		"openapi":    "3.0.1",
-		"info":       map[string]string{"title": m.t().Org + " Internal API", "version": "2.3.1"},
+		"info":       info,
 		"servers":    []any{map[string]string{"url": "/"}},
 		"paths":      paths,
 		"components": map[string]any{"securitySchemes": map[string]any{"bearer": map[string]string{"type": "http", "scheme": "bearer", "bearerFormat": "JWT"}}},
