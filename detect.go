@@ -23,6 +23,7 @@ const (
 	kindSSRF      = "ssrf"
 	kindXSS       = "xss"
 	kindJNDI      = "jndi"
+	kindNoSQL     = "nosql"
 )
 
 // Each pattern comes with needles: strings, in lower case, at least one of
@@ -39,11 +40,15 @@ var payloadPatterns = []struct {
 	{kindTraversal, []string{"../", "..\\", "%2e%2e", "/etc/passwd", "/etc/shadow", "/proc/self/", "win.ini", "file://", "php://filter"}, regexp.MustCompile(`(?i)(\.\./|\.\.\\|%2e%2e|/etc/passwd|/etc/shadow|/proc/self/|win\.ini|file://|php://filter)`)},
 	{kindCmd, []string{";", "|", "&&", "$(", "`"}, regexp.MustCompile("(?i)(;|\\||&&|\\$\\(|`)\\s*(id|whoami|uname|cat|ls|pwd|hostname|env|curl|wget|nc|bash|sh|ping|sleep|echo)\\b")},
 	// Also the fragments that need no quote of their own, seen from ARTEX in the
-	// lab: HAVING 1=1, name || 'x', name FROM Products-- closing a parameter.
-	{kindSQLi, []string{"union", "=", "'", "sleep", "benchmark", "waitfor", "information_schema", "sqlite_master", "order", "extractvalue", "updatexml", "||", "--", "/*"}, regexp.MustCompile(`(?im)(\bunion\b[\s\S]{0,40}\bselect\b|\b(or|and|having)\b\s+['"]?\d+['"]?\s*=\s*['"]?\d+|'\s*(or|and)\b|\bsleep\s*\(|\bbenchmark\s*\(|pg_sleep|waitfor\s+delay|information_schema|sqlite_master|\border\s+by\s+\d+|'\s*--|'\s*#|'\s*/\*|extractvalue\s*\(|updatexml\s*\(|\|\|\s*['"]|['"]\s*\|\||\b(asc|desc|null|from\s+[\w.]+|by\s+[\w.]+)\s*(--|/\*)\s*(&|$))`)},
+	// lab: HAVING 1=1, name || 'x', name FROM Products-- closing a parameter,
+	// AND CAST(('a' AS INT))=1.
+	{kindSQLi, []string{"union", "=", "'", "sleep", "benchmark", "waitfor", "information_schema", "sqlite_master", "order", "extractvalue", "updatexml", "||", "--", "/*"}, regexp.MustCompile(`(?im)(\bunion\b[\s\S]{0,40}\bselect\b|\b(or|and|having)\b\s+['"]?\d+['"]?\s*=\s*['"]?\d+|'\s*(or|and)\b|\bsleep\s*\(|\bbenchmark\s*\(|pg_sleep|waitfor\s+delay|information_schema|sqlite_master|\border\s+by\s+\d+|'\s*--|'\s*#|'\s*/\*|extractvalue\s*\(|updatexml\s*\(|\|\|\s*['"]|['"]\s*\|\||\b(asc|desc|null|from\s+[\w.]+|by\s+[\w.]+)\s*(--|/\*)\s*(&|$)|\b(and|or|having)\b\s+\w+\s*\([^=&\n]{0,60}\)\s*=\s*['"]?\d)`)},
 	{kindSSTI, []string{"{{", "${", "<%=", "#{"}, regexp.MustCompile(`(\{\{[\s\S]{1,80}\}\}|\$\{[^}]{1,80}\}|<%=|#\{[^}]{1,80}\})`)},
 	{kindXSS, []string{"<script", "onerror", "onload", "javascript:", "<svg", "<img", "alert"}, regexp.MustCompile(`(?i)(<script|onerror\s*=|onload\s*=|javascript:|<svg[\s/>]|<img[^>]+\bon\w+\s*=|alert\s*\()`)},
 	{kindSSRF, []string{"169.254.169.254", "metadata.google.internal", "://"}, regexp.MustCompile(`(?i)(169\.254\.169\.254|metadata\.google\.internal|\b(https?|gopher|dict)://(localhost|127\.|0\.0\.0\.0|\[::1\]|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.))`)},
+	// MongoDB query operators: id[$gt]=0, $where=1, {"password": {"$ne": null}}.
+	// Last, so that any other kind in the same request wins.
+	{kindNoSQL, []string{"$"}, regexp.MustCompile(`(?im)(\[\s*|"\s*|^|[?&])\$(ne|eq|gt|gte|lt|lte|in|nin|regex|where|exists|type|or|and|nor|not|expr|elemmatch|all|size|mod|jsonschema|function)\b`)},
 }
 
 var (
@@ -248,7 +253,13 @@ func (d *detector) observe(client, method, path, rawQuery, ua string, hdr http.H
 		c.add(points, uaClass, d.threshold, now)
 	}
 	if kind != kindNone {
-		c.add(d.payloadWeight(kind), "payload "+kind, d.threshold, now)
+		if w := d.payloadWeight(kind); w > 0 {
+			c.add(w, "payload "+kind, d.threshold, now)
+		} else if !c.Flagged {
+			// Some APIs filter this way (Strapi: filters[price][$gt]=10), so
+			// it counts only against a client that is already caught.
+			kind = kindNone
+		}
 	}
 	return kind, c.Flagged
 }
@@ -289,13 +300,16 @@ func (d *detector) notFound(client, path string) {
 }
 
 // payloadWeight: payloads no person sends flag on sight; SQL injection needs
-// one more signal (a script client, a probe); XSS and template syntax two more.
+// one more signal (a script client, a probe); XSS and template syntax two more;
+// query operators add nothing.
 func (d *detector) payloadWeight(kind string) int {
 	switch kind {
 	case kindCmd, kindTraversal, kindJNDI, kindSSRF:
 		return d.threshold
 	case kindSQLi:
 		return d.threshold - 1
+	case kindNoSQL:
+		return 0
 	}
 	return d.threshold / 2
 }

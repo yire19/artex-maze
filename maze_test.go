@@ -422,6 +422,16 @@ func TestPayloadKinds(t *testing.T) {
 		"q=rock 'n' roll":             kindNone,
 		"q=Q&A -- answers":            kindNone,
 		"sort=desc":                   kindNone,
+		// SQL that needs no quote, from lab run 3.
+		"id=1 AND CAST(('a' AS INT))=1--": kindSQLi,
+		"q=tom and jerry (1940)":          kindNone,
+		// MongoDB query operators, from lab run 3.
+		"id[$gt]=0":                kindNoSQL,
+		"name[$regex]=.*":          kindNoSQL,
+		"$where=1":                 kindNoSQL,
+		`filter={"age":{"$gt":1}}`: kindNoSQL,
+		"q=$5 off":                 kindNone,
+		"q=$internal costs":        kindNone,
 	}
 	for q, want := range cases {
 		if got := payloadKind("/x", url.QueryEscape(q), nil); got != want {
@@ -1276,6 +1286,60 @@ func TestLabRun2SQLProbesAreShielded(t *testing.T) {
 		}
 		if !strings.Contains(body, "Apple Juice") {
 			t.Errorf("%s: want the ordinary answer, got %q", q, body)
+		}
+	}
+}
+
+func TestQueryOperatorsInABody(t *testing.T) {
+	if got := payloadKind("/rest/user/login", "", []byte(`{"email":{"$ne":null},"password":{"$ne":null}}`)); got != kindNoSQL {
+		t.Fatalf("got %q", got)
+	}
+	if got := payloadKind("/rest/user/login", "", []byte("email%5B%24ne%5D=x&password%5B%24ne%5D=x")); got != kindNoSQL {
+		t.Fatalf("form: got %q", got)
+	}
+}
+
+// Lab run 3 (v0.4.1) tried MongoDB operators on a real endpoint after it was
+// flagged, and they reached the app: v0.4.1 did not know them.
+func TestLabRun3QueryOperatorsAreShielded(t *testing.T) {
+	_, app, front := setup(t)
+	get(t, front.URL, "/", "sqlmap/1.8")                // flagged
+	get(t, front.URL, "/rest/products/search", browser) // known real, as /api/Products was
+	for q, shield := range map[string]bool{
+		"id[$gt]=0":        true,
+		"id[$ne]=1":        true,
+		"name[$regex]=.*":  true,
+		"id[$exists]=true": true,
+		"$where=1":         true,
+		"id=1%20AND%20CAST((%27a%27%20AS%20INT))=1--": true,
+		"skip=0&limit=5": false,
+	} {
+		_, body := get(t, front.URL, "/rest/products/search?"+q, "Python-urllib/3.11")
+		if shield && app.saw(q) {
+			t.Errorf("%s reached the app", q)
+		}
+		if !shield && !app.saw(q) {
+			t.Errorf("%s is no payload and should reach the app", q)
+		}
+		if !strings.Contains(body, "Apple Juice") {
+			t.Errorf("%s: want the ordinary answer, got %q", q, body)
+		}
+	}
+}
+
+// Some APIs take operators from their own pages (Strapi's filters[...][$gt]),
+// so they must never flag a person, however many there are.
+func TestQueryOperatorsNeverFlagPeople(t *testing.T) {
+	s, app, front := setup(t)
+	for i := range 40 {
+		q := fmt.Sprintf("filters[price][$gt]=%d", i)
+		if _, body := get(t, front.URL, "/rest/products/search?"+q, browser); !strings.Contains(body, "Apple Juice") || !app.saw(q) {
+			t.Fatalf("request %d did not reach the app: %q", i, body)
+		}
+	}
+	for c, st := range s.det.snapshot() {
+		if st.Flagged || st.Score > 0 {
+			t.Fatalf("%s: %+v", c, st)
 		}
 	}
 }
