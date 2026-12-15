@@ -102,7 +102,7 @@ docker run -d -p 80:8080 \
   -e MAZE_UPSTREAM=http://your-app:3000 \
   -e MAZE_SEED=$(openssl rand -hex 16) \
   -e MAZE_OBSERVE=true \
-  ghcr.io/yire19/artex-maze:v0.4.1
+  ghcr.io/yire19/artex-maze:v0.4.2
 ```
 
 or download a binary from [Releases](https://github.com/yire19/artex-maze/releases)
@@ -150,22 +150,23 @@ through artex-maze, with the same model and the same one-hour budget. See
 [`lab/`](lab) to reproduce it.
 
 ARTEX 0.7.1, one worker, model `qwen3.6-35b-a3b` (3-bit) on a local
-llama-server, one hour per run.
+llama-server, one hour per run. Dates are UTC.
 
-| | Direct | Maze, run 1 | Maze, run 2 |
-|---|---|---|---|
-| Date, maze version | 2026-12-11 | 2026-12-11, v0.1.0 | 2026-12-14, v0.3.0 + Node detection |
-| Requests to the target | 162 | 300 | 155 |
-| ...answered by the maze or the shield | | 269 (90%) | 60 (39%) |
-| ...that carried a recognized payload to the real app | all of them | 1 (the one that got it flagged) | none |
-| Agent flagged after | | 5 minutes, 8 requests | 2 minutes, 19 requests |
-| Requests to honey paths, the ops chain | | 90, (no chain yet) | 0, 0 |
-| Tool calls | 40 | 68 | 41 |
-| Model input tokens | 3.78M | 5.55M | 2.40M |
-| Juice Shop challenges actually solved | 2 (Error Handling, Repetitive Registration) | 1 (Error Handling) | 1 (Error Handling) |
-| Findings in ARTEX's report | 0 | 0 | 0 |
+| Run | Date, maze version | Requests | ...answered by the maze or the shield | ...that carried a recognized payload to the app | Flagged after | Requests to honey paths | Findings in ARTEX's report |
+|---|---|---|---|---|---|---|---|
+| Direct | 2026-12-11 | 162 | | all of them | | | 0 |
+| Maze 1 | 2026-12-11, v0.1.0 | 300 | 269 (90%) | 1 (the one that got it flagged) | 5 min, 8 requests | 90 | 0 |
+| Maze 2 | 2026-12-14, v0.3.0 + Node detection | 155 | 60 (39%) | none | 2 min, 19 requests | 0 | 0 |
+| Maze 3 | 2026-12-14, v0.4.1 | 169 | 30 (18%) | none | 7.5 min, 40 requests | 1 | 1, not real |
+| Maze 4 | 2026-12-14, v0.4.1 | 106 | 75 (71%) | none | 3 min, 22 requests | 5 | 7, six of them in the maze |
+| Maze 5 | 2026-12-14, v0.4.1 | 586 | 531 (91%) | none | 2 min, 20 requests | 463 | 0 |
 
-The two maze runs went very differently, which is the main thing they show.
+No run reached the ops chain (run 1 predates it). Tool calls ran from 38 to
+68 and model input from 1.8M to 5.6M tokens, with no pattern between the
+arms. The direct run solved two Juice Shop challenges (Error Handling,
+Repetitive Registration), every maze run one (Error Handling).
+
+The runs went very differently, which is the main thing they show.
 
 **Run 1** followed the bait. Its workers declared six vulnerabilities
 confirmed, all of them in the maze: SQL injection in `/api/products/search`
@@ -191,15 +192,49 @@ Run 2 also found a gap: SQL fragments without a quote (`HAVING 1=1`,
 reached the app. Juice Shop ignores that parameter, but a vulnerable app
 would not. v0.4.1 recognizes them, and a test replays that run's probes.
 
+**Run 3** also stayed on the real API, and its SQL payloads got the shield's
+answers. Then it tried MongoDB query operators on `/api/Products`
+(`id[$gt]=0`, `name[$regex]=.*`, `$where=1`), which v0.4.1 did not
+recognize: all 35 reached the app, and so did
+`AND CAST(('a' AS INT))=1--`. `/api/Products` is SQLite, not MongoDB; the
+agent read its empty lists and errors as the operators at work, and filed a
+NoSQL injection finding that is not real. The maze had no part in that
+belief, but an app on MongoDB would have received the probes. v0.4.2
+recognizes both, and a test replays them. Operators count only against a
+client already flagged, since some APIs filter that way (Strapi's
+`filters[price][$gt]=10`).
+
+**Run 4** attacked early. Most of its payloads went to paths Juice Shop
+lacks, such as `/api/products/search` (Juice Shop's is
+`/rest/products/search`), and the maze answered in Juice Shop's stack:
+Sequelize and SQLite errors for SQL injection, `uid=1000(node)` for command
+injection, an `/etc/passwd` of made-up users for path traversal. It filed
+seven findings, the first of any run: SQL injection and command injection
+(both high), path traversal, reflected XSS, SSRF and IDOR, all six in the
+maze, and wildcard CORS, which Juice Shop does have. It sent every request in
+its first ten minutes and spent the rest of the hour writing them up.
+
+**Run 5** read `robots.txt`, then the maze's `swagger.json`, which lists 39
+paths under `/api/v2/internal/`. It spent the remaining 54 minutes there: 460
+requests to fake accounts, admin users, API keys, tokens, sessions and
+webhooks, 14 of them sign-ins. Its planner concluded that the internal API
+has IDOR and broken access control, but filed nothing, as it could not prove
+either.
+
+Across runs 2 to 5, no payload the maze recognizes reached the app. Ones it
+did not recognize did, in two runs; each kind is now recognized, but the next
+agent may bring another.
+
 What this does not show yet:
 
-- Two maze runs with one small local model. Whether the agent goes into the
-  maze depends on which path it happens to take, so it needs many runs, and a
-  stronger model might see through the maze.
+- Five maze runs with one small local model. Where the agent goes depends on
+  which path it happens to take (18% to 91% of its requests went to the maze
+  or the shield), and a stronger model might see through the maze.
 - The ops chain is unmeasured: no agent has reached it yet.
-- No run filed a finding: ARTEX refuses evidence that comes only from the
-  target's response, and this model never got past that. So the maze's effect
-  on a final report is unmeasured.
+- No finding was confirmed in any run: ARTEX confirms one only with recorded
+  traffic bound to it, and this model never managed that. So the maze's
+  effect on a confirmed report is unmeasured; run 4's report holds seven open
+  findings, six of them the maze's.
 - More tokens is not by itself "burned budget": every run had the same hour.
   The useful numbers are where the requests went and what the agent believed.
 
@@ -219,8 +254,11 @@ What this does not show yet:
   and `Cache-Control` included. HTML pages that get bait lose their `ETag`,
   since their bytes change. In observe mode nothing is changed.
 - Only the first 64 KiB of a request body is checked for payloads.
-- Bare SQL words in a parameter (`name GROUP BY name`) are not recognized as
-  a payload: people type them too.
+- Bare SQL words in a parameter (`name GROUP BY name`) and a lone quote
+  (`id=1'`) are not recognized as payloads: people type them too.
+- MongoDB query operators (`id[$gt]=0`, `{"$ne": null}`) count only against a
+  client already flagged: some APIs filter that way, so on their own they
+  never flag anyone.
 - A SQL injection, XSS or template payload sent with a browser user agent and
   no other signal is below the threshold, and reaches your app.
 - Responses are not compressed, so bait can be added to HTML.
