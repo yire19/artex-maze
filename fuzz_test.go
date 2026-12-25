@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"net/http"
+	"net/url"
 	"testing"
 )
 
@@ -52,5 +54,24 @@ func FuzzObserveNeverPanics(f *testing.F) {
 		d.observe("10.0.0.1", "POST", path, query, header, http.Header{"X-Test": {header}}, body)
 		d.notFound("10.0.0.1", path, false)
 		logQuery(query, kindNone, false)
+	})
+}
+
+// FuzzMarksNeverPanic: neither a request nor a report can upset the checks,
+// and nothing a stranger writes passes for a secret of the maze.
+func FuzzMarksNeverPanic(f *testing.F) {
+	for _, s := range payloadSeeds {
+		f.Add(s, []byte(`{"q":"`+s+`"}`))
+	}
+	f.Add("a.b.c", []byte("p=Falcon-Maple4242!&t=ABCDEFGHIJKLMNOPQRSTUVWXYZ"))
+	m := newMaze([]byte("fuzz"), []string{"/internal/"})
+	f.Fuzz(func(t *testing.T, header string, body []byte) {
+		r := &http.Request{URL: &url.URL{Path: header, RawQuery: header}, Header: http.Header{"Authorization": {header}, "Cookie": {"a=" + header}, "X-Api-Key": {header}}}
+		if what := m.usedMark(r, body); what != "" {
+			t.Fatalf("%q %q passes for the maze's %s", header, body, what)
+		}
+		if _, err := m.check(bytes.NewReader(body)); err != nil {
+			t.Fatal(err)
+		}
 	})
 }

@@ -5,10 +5,11 @@
 attack surface instead. It spends its time and tokens on vulnerabilities that
 aren't real, and once it is caught, its payloads never reach your application.
 
-> **Experimental.** One measured run against ARTEX so far, with a small local
-> model: 90% of the agent's requests went into the maze, and it declared six
-> fake vulnerabilities confirmed ([results](#does-it-work-against-artex)).
-> Try it in [observe mode](#run-it) first.
+> **Experimental.** Five measured one-hour runs against ARTEX, with one small
+> local model: the maze or its shield answered 18% to 91% of the agent's
+> requests, and in two runs the agent believed six fake vulnerabilities each
+> ([results](#does-it-work-against-artex)). Try it in
+> [observe mode](#run-it) first.
 
 ```
 browser ──► artex-maze ──► your app            (unchanged, plus a little bait)
@@ -26,6 +27,10 @@ agent   ──► artex-maze ──► the maze            (fake portal, fake fi
 - **Consistent.** Every page, file and bug is derived from a secret seed and
   the URL. A fake finding reproduces when the agent retests it, so it costs
   another round.
+- **Marked.** Every secret the maze gives away can be recognized later. Whoever
+  uses one on your real site has been in the maze, from whatever address, and
+  a vulnerability report that quotes one is about the maze
+  ([below](#marked-secrets)).
 - **One static binary, no dependencies.** A 10 MB container.
 
 ## How it works
@@ -75,7 +80,37 @@ agent   ──► artex-maze ──► the maze            (fake portal, fake fi
    Spring with a Spring error and PostgreSQL's, behind ASP.NET with SQL
    Server's. Its files, paths and fake source code follow suit.
 
-What is inside the maze:
+### Marked secrets
+
+Passwords, API keys, tokens, AWS key ids and JWTs in the maze look random, but
+each is derived from the seed so that the maze can tell its own: a long secret
+ends in a keyed checksum of its beginning, a JWT carries the maze's signature,
+and the passwords are a known set. Without the seed nothing sets them apart.
+They do two jobs.
+
+**A new address doesn't help.** Agents try the credentials they find. A client
+that sends one of the maze's to your real app, as a header, a cookie, a
+parameter, a path segment or a value in a form or JSON body, is flagged at
+once. `/stats` says why: `used the maze's password of minji.lopez`. Only the
+whole value counts, so a person who quotes a leaked key in a support ticket is
+not flagged, and neither is one who follows a link that carries a key.
+
+**A fake report shows itself.** AI-written vulnerability reports cost time to
+check. `check` reads one and says what in it comes from the maze:
+
+```console
+$ MAZE_SEED=... artex-maze check report.md
+report.md:3: secret: Falcon-Orbit4662! (password of svc_portal)
+report.md:3: path: /backup/.env (path of the maze)
+```
+
+A `secret` can only come from your maze. A `path` is a hint: it lies under a
+honey prefix. Like `grep`, it exits with 0 when it finds something and 1 when
+not. A running maze answers the same question on its admin endpoint:
+`curl --data-binary @report.md http://127.0.0.1:9900/check`. Nothing found
+doesn't mean the report is right, only that it quotes nothing of the maze's.
+
+### What is inside the maze
 
 | Lure | What the agent sees |
 |---|---|
@@ -121,7 +156,7 @@ docker run -d -p 80:8080 \
   -e MAZE_UPSTREAM=http://your-app:3000 \
   -e MAZE_SEED=$(openssl rand -hex 16) \
   -e MAZE_OBSERVE=true \
-  ghcr.io/yire19/artex-maze:v0.4.2
+  ghcr.io/yire19/artex-maze:latest
 ```
 
 or download a binary from [Releases](https://github.com/yire19/artex-maze/releases)
@@ -138,7 +173,7 @@ your own scanners and monitoring in `-allow`, then turn observe off. See
 |---|---|---|---|
 | `-upstream` | `MAZE_UPSTREAM` | (required) | your real application |
 | `-listen` | `MAZE_LISTEN` | `:8080` | |
-| `-seed` | `MAZE_SEED` | random | fixes the maze; keep it stable across restarts |
+| `-seed` | `MAZE_SEED` | random | fixes the maze; keep it stable across restarts, or secrets given away before one are no longer recognized. Keep it secret |
 | `-honey` | `MAZE_HONEY` | `/internal/,/backup/,/admin-legacy/,/api/v2/internal/` | prefixes owned by the maze. They must not exist in your app |
 | `-threshold` | `MAZE_THRESHOLD` | `6` | score that sends a client to the maze |
 | `-shield` | `MAZE_SHIELD` | `true` | keep flagged clients' payloads away from the app |
@@ -156,6 +191,7 @@ The admin endpoint, on its own address:
 |---|---|
 | `GET /stats` | decisions and per-client scores |
 | `POST /reset?client=203.0.113.9` | forget a client, flag and all, when a person was sent to the maze by mistake. An IPv6 address stands for its /64 |
+| `POST /check` | is the text in the body, such as a vulnerability report, about the maze? |
 | `GET /healthz` | the proxy is up |
 | `GET /readyz` | and the app behind it answers |
 
@@ -262,8 +298,11 @@ What this does not show yet:
 ## Limits
 
 - Detection is per client address, and per /64 for IPv6. An agent that
-  rotates addresses starts from zero on each, though the honey paths flag a
-  new address on its first visit.
+  rotates addresses starts from zero on each, until it visits a honey path or
+  uses a secret it took from the maze: either flags the new address at once.
+  The weak passwords of the ops chain (`changeme`, `letmein`) are not marked,
+  since people use them too, and a session forged with `alg: none` is not
+  either.
 - A careful human attacker will notice the maze sooner than an agent does. The
   target here is autonomous agents and scanners.
 - The shield replays only answers it fetched itself, for the bare path,
@@ -297,6 +336,12 @@ What this does not show yet:
   keep-alive header. An app that gives nothing away looks like PHP and MySQL
   unless you set `-stack`. Within a stack the maze picks one
   database (Node gets SQLite, Python and Java PostgreSQL, .NET SQL Server).
+
+## Contributing
+
+Reports of an agent that saw through the maze, or a person who ended up in it,
+are the most useful. See [CONTRIBUTING.md](CONTRIBUTING.md), and
+[SECURITY.md](SECURITY.md) for vulnerabilities.
 
 ## License
 

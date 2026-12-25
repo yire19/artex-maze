@@ -47,6 +47,9 @@ type config struct {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "check" {
+		os.Exit(runCheck(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
 	var cfg config
 	var honey, allow string
 	flag.StringVar(&cfg.listen, "listen", env("MAZE_LISTEN", ":8080"), "address to serve on")
@@ -54,7 +57,7 @@ func main() {
 	flag.StringVar(&cfg.admin, "admin", env("MAZE_ADMIN", "127.0.0.1:9900"), "stats endpoint address (empty to disable)")
 	flag.StringVar(&cfg.seed, "seed", env("MAZE_SEED", ""), "secret that fixes the maze's content (random if empty)")
 	flag.StringVar(&cfg.logPath, "log", env("MAZE_LOG", ""), "JSON lines event log (stderr if empty)")
-	flag.StringVar(&honey, "honey", env("MAZE_HONEY", "/internal/,/backup/,/admin-legacy/,/api/v2/internal/"), "path prefixes owned by the maze; must not exist in the real app")
+	flag.StringVar(&honey, "honey", env("MAZE_HONEY", defaultHoney), "path prefixes owned by the maze; must not exist in the real app")
 	flag.IntVar(&cfg.threshold, "threshold", envInt("MAZE_THRESHOLD", 6), "score at which a client is sent to the maze")
 	flag.BoolVar(&cfg.shield, "shield", envBool("MAZE_SHIELD", true), "keep payloads from flagged clients away from the real app")
 	flag.BoolVar(&cfg.bait, "bait", envBool("MAZE_BAIT", true), "advertise the maze in robots.txt and HTML comments")
@@ -63,13 +66,7 @@ func main() {
 	flag.StringVar(&cfg.stack, "stack", env("MAZE_STACK", "auto"), "what the maze claims to run on: auto (learned from the app's headers), php, node, python, java, dotnet, optionally with a database: node/postgres")
 	flag.StringVar(&allow, "allow", env("MAZE_ALLOW", ""), "addresses or CIDRs never flagged, e.g. your office or your own scanner")
 	flag.Parse()
-	for _, h := range strings.Split(honey, ",") {
-		if h = strings.TrimSpace(h); h != "" {
-			// A prefix ends at a slash: /api must not take /apiary.
-			h = "/" + strings.Trim(strings.ToLower(h), "/") + "/"
-			cfg.honey = append(cfg.honey, h)
-		}
-	}
+	cfg.honey = parseHoney(honey)
 	nets, err := parseAllow(allow)
 	if err != nil {
 		log.Fatal(err)
@@ -264,6 +261,10 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	client := groupKey(ip)
 	kind, flagged := kindNone, false
 	if !allowed {
+		// Before the detector, so this very request counts as a flagged one.
+		if what := s.maze.usedMark(r, body[:min(len(body), maxScan)]); what != "" {
+			s.det.flag(client, "used the maze's "+what)
+		}
 		kind, flagged = s.det.observe(client, r.Method, r.URL.Path, r.URL.RawQuery, r.UserAgent(), r.Header, body[:min(len(body), maxScan)])
 	}
 
@@ -947,6 +948,16 @@ func (s *server) adminHandler() http.Handler {
 		}
 		jsonOut(w, 200, map[string]any{"client": c, "forgotten": s.det.reset(c)})
 	})
+	// Is this report about the maze? The body is any text: a vulnerability
+	// report, a paste, another system's log.
+	mux.HandleFunc("POST /check", func(w http.ResponseWriter, r *http.Request) {
+		marks, err := s.maze.check(http.MaxBytesReader(w, r.Body, 16<<20))
+		if err != nil {
+			jsonOut(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		jsonOut(w, 200, map[string]any{"maze": len(marks) > 0, "marks": append([]mark{}, marks...)})
+	})
 	// Alive: the proxy answers. Ready: and the app behind it answers too.
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		jsonOut(w, 200, map[string]any{"ok": true})
@@ -992,6 +1003,20 @@ func (s *server) allowed(client string) bool {
 		}
 	}
 	return false
+}
+
+const defaultHoney = "/internal/,/backup/,/admin-legacy/,/api/v2/internal/"
+
+// parseHoney reads "/internal/, /backup" into path prefixes.
+func parseHoney(s string) []string {
+	var out []string
+	for _, h := range strings.Split(s, ",") {
+		if h = strings.TrimSpace(h); h != "" {
+			// A prefix ends at a slash: /api must not take /apiary.
+			out = append(out, "/"+strings.Trim(strings.ToLower(h), "/")+"/")
+		}
+	}
+	return out
 }
 
 // parseAllow reads "10.0.0.0/8, 203.0.113.7" into networks.

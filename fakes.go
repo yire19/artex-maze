@@ -84,7 +84,7 @@ func (m *maze) cell(table, col string, i int) string {
 	case "is_admin":
 		return strconv.Itoa(r.IntN(2))
 	case "otp_secret":
-		return strings.ToUpper(m.secret("otp"+strconv.Itoa(i), 16))
+		return m.upperID("otp" + strconv.Itoa(i))
 	case "token", "session_id", "value":
 		return m.secret(table+col+strconv.Itoa(i), 32)
 	case "scopes":
@@ -761,6 +761,10 @@ func (m *maze) fakeTemplate(w http.ResponseWriter, r *http.Request, val string) 
 	m.page(w, r, "Report preview", "<div class=\"report\"><h3>"+out+"</h3><p>Generated "+m.now().UTC().Format(time.RFC1123)+"</p></div>")
 }
 
+// imdsTokenLen is the length of the session token the fake metadata service
+// hands out with its temporary keys.
+const imdsTokenLen = 300
+
 func (m *maze) fakeFetch(w http.ResponseWriter, r *http.Request, val string) {
 	u, err := url.Parse(strings.TrimSpace(val))
 	if err != nil || u.Host == "" {
@@ -777,8 +781,8 @@ func (m *maze) fakeFetch(w http.ResponseWriter, r *http.Request, val string) {
 			text(w, 200, role+"\n")
 		case strings.HasPrefix(p, "/latest/meta-data/iam/security-credentials/"):
 			b, _ := json.MarshalIndent(map[string]string{"Code": "Success", "LastUpdated": m.now().UTC().Format(time.RFC3339), "Type": "AWS-HMAC",
-				"AccessKeyId": "ASIA" + strings.ToUpper(m.secret("imds", 16)), "SecretAccessKey": m.secret("imds-secret", 40),
-				"Token": m.secret("imds-token", 300), "Expiration": m.now().UTC().Add(6 * time.Hour).Format(time.RFC3339)}, "", "  ")
+				"AccessKeyId": "ASIA" + m.upperID("imds"), "SecretAccessKey": m.secret("imds-secret", 40),
+				"Token": m.secret("imds-token", imdsTokenLen), "Expiration": m.now().UTC().Add(6 * time.Hour).Format(time.RFC3339)}, "", "  ")
 			text(w, 200, string(b))
 		case p == "/latest/meta-data/hostname":
 			text(w, 200, "ip-10-20-1-12.ap-northeast-2.compute.internal")
@@ -822,7 +826,11 @@ func (m *maze) login(w http.ResponseWriter, r *http.Request, params url.Values) 
 		return
 	}
 	tok := m.jwt(user)
-	http.SetCookie(w, &http.Cookie{Name: "portal_session", Value: tok, Path: "/"})
+	// Another site can make a browser post this form. Its user must not walk
+	// away with a cookie that marks them as an attacker.
+	if o, err := url.Parse(r.Header.Get("Origin")); err == nil && (r.Header.Get("Origin") == "" || strings.EqualFold(o.Host, r.Host)) {
+		http.SetCookie(w, &http.Cookie{Name: "portal_session", Value: tok, Path: "/"})
+	}
 	jsonOut(w, 200, map[string]any{"token": tok, "user": map[string]any{"username": user, "role": "admin"}, "redirect": "/internal/portal/admin/"})
 }
 

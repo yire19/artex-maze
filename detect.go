@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -389,6 +390,10 @@ func (d *detector) flag(client, reason string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	c := d.state(client)
+	if c.Flagged && slices.Contains(c.Reasons, reason) {
+		c.evidence = d.now() // a token sent with every request is one reason
+		return
+	}
 	c.add(d.threshold, reason, d.threshold, d.now())
 }
 

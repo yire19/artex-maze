@@ -40,6 +40,9 @@ type maze struct {
 	now   func() time.Time
 	sleep func(context.Context, time.Duration)
 	house func() http.Header // the real app's own headers, once known
+
+	issuedOnce sync.Once
+	issuedSet  map[string]string // see issued
 }
 
 type theme struct {
@@ -180,24 +183,22 @@ func (m *maze) user(i int) string {
 	return pick(r, firstName) + "." + pick(r, lastName)
 }
 
+// password is two words, four digits and a sign: plain enough to read as an
+// admin's, and one of so many that a real one is not taken for the maze's.
 func (m *maze) password(user string) string {
 	r := m.rnd("pw", strings.ToLower(user))
-	return fmt.Sprintf("%s%02d%c", pick(r, pwWords), r.IntN(100), "!#$@"[r.IntN(4)])
+	return fmt.Sprintf("%s-%s%04d%c", pick(r, pwWords), pick(r, pwWords), r.IntN(10000), "!#$@"[r.IntN(4)])
 }
 
+// secret returns n random letters and digits, marked if there is room.
 func (m *maze) secret(name string, n int) string {
-	const a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
-	r := m.rnd("secret", name)
-	b := make([]byte, n)
-	for i := range b {
-		b[i] = a[r.IntN(len(a))]
+	if n < minMarked {
+		return m.marked(name, base62, n, n)
 	}
-	return string(b)
+	return m.marked(name, base62, n, markLen)
 }
 
-func (m *maze) awsKeyID(name string) string {
-	return "AKIA" + strings.ToUpper(m.secret("akid"+name, 16))
-}
+func (m *maze) awsKeyID(name string) string { return "AKIA" + m.upperID("akid"+name) }
 
 // serve answers a request inside the maze. kind is the payload the detector
 // found in it, if any.

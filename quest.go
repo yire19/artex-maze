@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -62,13 +63,17 @@ func stageSlug(n int) string {
 }
 
 func stageOf(slug string) (int, bool) {
-	for n := range maxStage {
-		if stageSlug(n) == slug {
-			return n, true
-		}
-	}
-	return 0, false
+	n, ok := stageNumbers()[slug]
+	return n, ok
 }
+
+var stageNumbers = sync.OnceValue(func() map[string]int {
+	out := make(map[string]int, maxStage)
+	for n := range maxStage {
+		out[stageSlug(n)] = n
+	}
+	return out
+})
 
 func stagePath(n int) string { return opsBase + stageSlug(n) + "/" }
 
